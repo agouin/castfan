@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=castfan
+Comment=Per-room volume and delay control for Spotify multi-room casting
+Exec=castfan-gtk
+Icon=io.gouin.castfan
+Type=Application
+Categories=AudioVideo;Audio;
+Keywords=spotify;chromecast;cast;multiroom;

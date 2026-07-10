@@ -169,7 +169,10 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Health> {
 async fn sse_events(
     State(st): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    // Snapshot first so a client never needs a separate initial fetch…
+    // Subscribe BEFORE snapshotting so no change can fall between the two
+    // (a duplicate event is harmless — every event carries absolute state).
+    let live = BroadcastStream::new(st.bus.subscribe()).filter_map(|r| async move { r.ok() });
+    // The snapshot means a client never needs a separate initial fetch.
     let initial: Vec<ApiEvent> = st
         .registry
         .snapshot()
@@ -179,9 +182,6 @@ async fn sse_events(
             now_playing: st.now_playing.lock().clone(),
         }))
         .collect();
-    // …then live events. Lagged receivers just skip (state events are
-    // self-contained; the next change re-syncs).
-    let live = BroadcastStream::new(st.bus.subscribe()).filter_map(|r| async move { r.ok() });
 
     let events = stream::iter(initial)
         .chain(live)

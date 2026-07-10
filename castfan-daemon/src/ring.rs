@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(out, real);
         // …followed by silence.
         let mut out = vec![0i16; 100 * CHANNELS];
-        assert_eq!(ring.read_at((SAMPLE_RATE / 10) as u64, &mut out), ReadResult::Ok(100));
+        assert_eq!(ring.read_at(SAMPLE_RATE / 10, &mut out), ReadResult::Ok(100));
         assert!(out.iter().all(|&s| s == 0));
 
         shutdown.cancel();
