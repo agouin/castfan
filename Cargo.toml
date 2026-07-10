@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = ["castfan-types", "castfan-daemon", "castfan-gtk"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/agouin/castfan"
+
+[workspace.dependencies]
+castfan-types = { path = "castfan-types" }
+
+# async + http
+tokio = { version = "1.52", features = ["full"] }
+tokio-util = "0.7"
+tokio-stream = { version = "0.1", features = ["sync"] }
+axum = "0.8"
+futures-util = "0.3"
+bytes = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "webpki-roots"] }
+
+# spotify — librespot demands exactly ONE TLS feature per crate; a custom
+# Sink needs zero audio-backend features (verified against 0.8.0 sources).
+librespot-core = { version = "0.8", default-features = false, features = ["native-tls"] }
+librespot-playback = { version = "0.8", default-features = false, features = ["native-tls"] }
+librespot-connect = { version = "0.8", default-features = false, features = ["native-tls"] }
+librespot-discovery = { version = "0.8", default-features = false, features = ["with-libmdns", "native-tls"] }
+librespot-metadata = { version = "0.8", default-features = false, features = ["native-tls"] }
+
+# cast
+rust_cast = "0.21"
+mdns-sd = "0.20"
+
+# config + serde
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+
+# gui — gnome_49 = GTK 4.20 / libadwaita 1.8 / glib 2.86 (Fedora 43);
+# do NOT depend on gtk4/libadwaita directly, use relm4::{gtk, adw} re-exports.
+relm4 = { version = "0.11", features = ["libadwaita", "macros", "gnome_49"] }
+
+# misc
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+anyhow = "1"
+parking_lot = "0.12"
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+strip = true

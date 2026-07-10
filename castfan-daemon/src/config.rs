@@ -1,0 +1,315 @@
+//! TOML config (user-authored, kept pristine) + runtime state file
+//! (volume/delay/enabled changes made through the API, persisted separately).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub daemon: DaemonConfig,
+    #[serde(default)]
+    pub spotify: SpotifyConfig,
+    #[serde(default)]
+    pub devices: Vec<DeviceConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonConfig {
+    /// HTTP bind address (REST + web UI + audio streams).
+    #[serde(default = "d_bind")]
+    pub bind: String,
+    /// Shared delay applied to every device, so per-device trim can go
+    /// negative (range effectively ±base). Milliseconds.
+    #[serde(default = "d_base_delay")]
+    pub base_delay_ms: u64,
+    /// Ring buffer length in seconds.
+    #[serde(default = "d_buffer_seconds")]
+    pub buffer_seconds: u64,
+    /// Host (IP or name) Cast devices use to reach this daemon's stream
+    /// URLs. Autodetected per device when unset (recommended).
+    #[serde(default)]
+    pub advertise_host: Option<String>,
+    /// Where runtime slider changes are persisted.
+    /// Default: `<config dir>/castfan.state.toml`.
+    #[serde(default)]
+    pub state_file: Option<PathBuf>,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        DaemonConfig {
+            bind: d_bind(),
+            base_delay_ms: d_base_delay(),
+            buffer_seconds: d_buffer_seconds(),
+            advertise_host: None,
+            state_file: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpotifyConfig {
+    /// Name shown in the Spotify device picker.
+    #[serde(default = "d_device_name")]
+    pub device_name: String,
+    /// Spotify stream bitrate: 96, 160 or 320 kbit/s.
+    #[serde(default = "d_bitrate")]
+    pub bitrate: u16,
+    /// Credential/audio cache directory.
+    /// Default: `$XDG_CACHE_HOME/castfan` (or `~/.cache/castfan`).
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
+}
+
+impl Default for SpotifyConfig {
+    fn default() -> Self {
+        SpotifyConfig {
+            device_name: d_device_name(),
+            bitrate: d_bitrate(),
+            cache_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceConfig {
+    /// Friendly name, matched against the mDNS `fn` TXT property.
+    pub name: String,
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    /// 0.0–1.0
+    #[serde(default = "d_volume")]
+    pub volume: f32,
+    /// Milliseconds relative to base delay (may be negative down to -base).
+    #[serde(default)]
+    pub delay_ms: i64,
+}
+
+fn d_bind() -> String {
+    "0.0.0.0:8977".into()
+}
+fn d_base_delay() -> u64 {
+    3000
+}
+fn d_buffer_seconds() -> u64 {
+    60
+}
+fn d_device_name() -> String {
+    "Whole Home".into()
+}
+fn d_bitrate() -> u16 {
+    320
+}
+fn d_true() -> bool {
+    true
+}
+fn d_volume() -> f32 {
+    0.5
+}
+
+impl Config {
+    pub fn load(path: &Path) -> anyhow::Result<Config> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        let cfg: Config =
+            toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !matches!(self.spotify.bitrate, 96 | 160 | 320) {
+            bail!("spotify.bitrate must be 96, 160 or 320");
+        }
+        if self.daemon.buffer_seconds < 10 {
+            bail!("daemon.buffer_seconds must be at least 10");
+        }
+        let (min, max) = self.delay_bounds();
+        let mut seen = BTreeMap::new();
+        for d in &self.devices {
+            let id = castfan_types::device_id_from_name(&d.name);
+            if id.is_empty() {
+                bail!("device name {:?} produces an empty id", d.name);
+            }
+            if let Some(prev) = seen.insert(id.clone(), &d.name) {
+                bail!("devices {:?} and {:?} collide on id {:?}", prev, d.name, id);
+            }
+            if !(0.0..=1.0).contains(&d.volume) {
+                bail!("device {:?}: volume must be within 0.0–1.0", d.name);
+            }
+            if d.delay_ms < min || d.delay_ms > max {
+                bail!("device {:?}: delay_ms must be within {min}..={max}", d.name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Valid per-device `delay_ms` range given base delay and ring length:
+    /// total delay (base + device) must stay within `[0, buffer - 5 s]`.
+    pub fn delay_bounds(&self) -> (i64, i64) {
+        let base = self.daemon.base_delay_ms as i64;
+        let max_total = (self.daemon.buffer_seconds as i64 * 1000 - 5000).max(base);
+        (-base, max_total - base)
+    }
+
+    /// Resolved runtime-state file path.
+    pub fn state_path(&self, config_path: &Path) -> PathBuf {
+        self.daemon.state_file.clone().unwrap_or_else(|| {
+            config_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("castfan.state.toml")
+        })
+    }
+
+    /// Resolved credential cache directory.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.spotify.cache_dir.clone().unwrap_or_else(|| {
+            std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("castfan")
+        })
+    }
+}
+
+/// Runtime overrides persisted when sliders move. Keyed by device id.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RuntimeState {
+    #[serde(default)]
+    pub devices: BTreeMap<String, DeviceOverride>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DeviceOverride {
+    pub volume: Option<f32>,
+    pub delay_ms: Option<i64>,
+    pub enabled: Option<bool>,
+}
+
+impl RuntimeState {
+    /// Missing or unreadable file → pristine state (config values win).
+    pub fn load(path: &Path) -> RuntimeState {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => toml::from_str(&raw).unwrap_or_else(|e| {
+                tracing::warn!("ignoring corrupt state file {}: {e}", path.display());
+                RuntimeState::default()
+            }),
+            Err(_) => RuntimeState::default(),
+        }
+    }
+
+    /// Atomic save (tmp + rename).
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        let raw = toml::to_string_pretty(self)?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, raw)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_parses_with_defaults() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [daemon]
+            bind = "0.0.0.0:8977"
+            base_delay_ms = 3000
+            buffer_seconds = 60
+
+            [spotify]
+            device_name = "Whole Home"
+            bitrate = 320
+
+            [[devices]]
+            name = "Kitchen speaker"
+            enabled = true
+            volume = 0.6
+            delay_ms = 0
+
+            [[devices]]
+            name = "Living Room TV"
+            "#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.devices.len(), 2);
+        assert_eq!(cfg.devices[1].volume, 0.5);
+        assert!(cfg.devices[1].enabled);
+        assert_eq!(cfg.delay_bounds(), (-3000, 52_000));
+    }
+
+    #[test]
+    fn empty_config_is_valid() {
+        let cfg: Config = toml::from_str("").unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.daemon.bind, "0.0.0.0:8977");
+        assert_eq!(cfg.daemon.base_delay_ms, 3000);
+        assert_eq!(cfg.spotify.device_name, "Whole Home");
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [[devices]]
+            name = "A"
+            volume = 1.5
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.validate().is_err());
+
+        let cfg: Config = toml::from_str(
+            r#"
+            [[devices]]
+            name = "Same!"
+            [[devices]]
+            name = "same"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.validate().is_err());
+
+        let cfg: Config = toml::from_str(
+            r#"
+            [[devices]]
+            name = "A"
+            delay_ms = -4000
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn state_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("castfan-test-{}", std::process::id()));
+        let path = dir.join("state.toml");
+        let mut st = RuntimeState::default();
+        st.devices.insert(
+            "kitchen-speaker".into(),
+            DeviceOverride { volume: Some(0.8), delay_ms: Some(-250), enabled: Some(false) },
+        );
+        st.save(&path).unwrap();
+        assert_eq!(RuntimeState::load(&path), st);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

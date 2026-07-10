@@ -1,0 +1,132 @@
+# castfan — implementation design notes
+
+Decisions made during initial implementation (July 2026), based on reading the
+actual dependency sources (librespot 0.8.0, rust_cast 0.21.0, mdns-sd 0.20.1,
+axum 0.8.9, relm4 0.11.0). Complements `PLAN_MASTER.md`.
+
+## Locked-in decisions
+
+1. **librespot features**: every librespot crate gets `default-features =
+   false, features = ["native-tls"]` (exactly one TLS feature is mandatory);
+   discovery adds `with-libmdns`. No audio-backend features — we implement our
+   own `Sink`. librespot delivers `AudioPacket::Samples(Vec<f64>)` (interleaved
+   stereo 44.1 kHz); convert with `Converter::f64_to_s16`.
+2. **Spotify volume never touches PCM**: `Player::new` gets
+   `Box::new(NoOpVolume)`; `Spirc::new` gets a `SoftMixer` so the Connect
+   protocol still has a volume state to talk to. `ConnectConfig.disable_volume
+   = true` hides the volume control in the Spotify UI (per-device volume is
+   castfan's job, not Spotify's).
+3. **rust_cast is fully blocking and `CastDevice` is `!Send`** (Rc/RefCell
+   internally). One dedicated OS thread per device owns the connection and
+   runs both the `receive()` loop and command execution (drain a `std::mpsc`
+   with `try_recv()` after every `receive()`). Never call channel methods
+   from two threads — command helpers read the socket internally and a
+   concurrent `receive()` steals their responses.
+4. **Volume latency workaround**: the session thread wakes only on inbound
+   traffic (device PINGs every ~5 s ⇒ worst-case ~5 s command latency, no
+   socket timeout API). Volume must feel live, so volume changes go over a
+   *transient* connection (fresh `CastDevice::connect_without_host_verification`
+   → `connection.connect("receiver-0")` → `receiver.set_volume` → drop),
+   serialized per device with latest-value-wins coalescing. LOAD/stop stay on
+   the persistent session thread.
+5. **`connect_without_host_verification` always** — real Cast devices use
+   self-signed certs; the verifying `connect()` cannot work.
+6. **No live metadata updates on device displays in v1**: the Default Media
+   Receiver only takes metadata via LOAD, and re-LOADing interrupts audio and
+   resets the delay-priming. v1 LOADs once with generic metadata. Live track
+   metadata on TVs = Phase 5 (custom receiver app or accepting re-LOAD gaps).
+7. **Hijack politeness**: unsolicited RECEIVER_STATUS without our
+   `session_id`, or `ConnectionResponse::Close`, means another sender took
+   over → state `Hijacked`, stand down (no reconnect) until re-enabled.
+8. **Graceful shutdown**: infinite WAV/SSE bodies would deadlock axum's
+   `with_graceful_shutdown`. All infinite streams are wrapped in
+   `take_until(shutdown.cancelled_owned())`; a root `CancellationToken`
+   fans out to the ring clock, spotify source, cast supervisors and HTTP.
+9. **Delay semantics** (`stream/mod.rs`): on connect the reader blasts the
+   full `base+device` backlog (primes the device buffer), then paces at 1×
+   behind the write head. Delay *changes* are relative jumps of the read
+   position (back = replay = later; forward = skip = earlier). Absolute
+   re-anchor only on connect and `TooOld`.
+10. **Runtime state**: API mutations persist volume/delay/enabled to
+    `castfan.state.toml` next to the config (config file itself is never
+    rewritten). Overrides win over config values at startup.
+11. **Transitive-dep pin**: `vergen` is pinned to 9.0.6 in `Cargo.lock`
+    (librespot-core's build script breaks with vergen 9.1 + vergen-gitcl
+    1.0.8). Don't `cargo update` it blindly.
+12. **rustls provider**: rust_cast uses rustls 0.23 with the aws-lc-rs
+    provider. If the daemon's dep graph ever gains a second rustls provider
+    (e.g. `ring`), call
+    `rustls::crypto::aws_lc_rs::default_provider().install_default()` once at
+    startup. Not needed while librespot uses native-tls.
+
+## Module contracts
+
+Existing, tested modules (do not change their public API without updating
+callers/tests): `ring.rs` (`RingBuffer`, `SourceQueue::send(Vec<i16>) -> bool`
+blocking-on-backpressure, `source_channel`, `RingClock::run(CancellationToken)`),
+`registry.rs` (`Registry`, `Device` getters + `bump_nonce()`, mutators publish
+`ApiEvent::DeviceChanged` on the bus), `events.rs` (`Bus =
+broadcast::Sender<ApiEvent>`), `stream/` (wav framing + `wav_stream`),
+`api.rs` (`AppState`, `router`), `config.rs` (`Config`, `RuntimeState`),
+`castfan-types` (all API payloads).
+
+### `source/spotify.rs`
+
+```rust
+pub async fn run(
+    cfg: crate::config::SpotifyConfig,
+    cache_dir: std::path::PathBuf,
+    queue: crate::ring::SourceQueue,
+    bus: crate::events::Bus,
+    now_playing: std::sync::Arc<parking_lot::Mutex<castfan_types::NowPlaying>>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()>
+```
+
+Runs until shutdown. Owns discovery (zeroconf), session/Spirc lifecycle
+(cached credentials first, then discovery stream; retry with backoff on
+errors — the daemon must survive Spotify hiccups). The `Sink` converts
+`f64→i16` and pushes into `queue` (blocking send from the player thread is
+the intended pacing). Player events update `now_playing` and publish
+`ApiEvent::NowPlayingChanged` (only on actual change). `PlayerEvent` state
+mapping: Playing→Playing, Paused→Paused, Stopped/SessionDisconnected→Idle;
+`TrackChanged` carries title/artists/album/cover URL via
+`audio_item.unique_fields`.
+
+### `cast/mod.rs` + `cast/session.rs`
+
+```rust
+pub struct CastOptions {
+    pub advertise_host: Option<String>, // config override for stream URLs
+    pub http_port: u16,                 // actual bound port
+    pub stream_title: String,           // e.g. "Whole Home" for displays
+}
+
+pub async fn run(
+    registry: std::sync::Arc<crate::registry::Registry>,
+    bus: crate::events::Bus,
+    opts: CastOptions,
+    shutdown: tokio_util::sync::CancellationToken,
+)
+```
+
+Internals:
+- **Discovery task**: `mdns-sd` browse `_googlecast._tcp.local.`; match the
+  `fn` TXT property against configured device names; `registry.set_addr`.
+- **Per-device supervisor** (tokio task): waits for enabled+address, spawns
+  the session thread, restarts with 1→2→4…30 s backoff on failure. Hijack →
+  `DeviceState::Hijacked` and stand down until `enabled` is toggled on again
+  (watch the bus). Disabled → tell the thread to quit (stop app), state
+  `Disabled`.
+- **Session thread** (std thread, owns `CastDevice`): connect → launch
+  Default Media Receiver → `connection.connect(transport_id)` → LOAD
+  `http://{host}:{port}/stream/{id}?nonce={n}` (bump nonce each LOAD) as
+  `StreamType::Live`, `audio/wav`, generic MusicTrack metadata
+  (`stream_title`). Then receive loop: answer PINGs, watch for hijack/idle,
+  apply initial volume, drain command mpsc after each receive.
+- **Volume applier**: per-device tokio task; watches bus `DeviceChanged`
+  volume diffs (epsilon 0.005 vs last applied), coalesces, applies via
+  transient connection in `spawn_blocking`. Also observes device-side volume
+  from RECEIVER_STATUS on the session thread → `registry.observe_volume`.
+- Stream host: `advertise_host` if set, else per-device autodetect: bind a
+  UDP socket, `connect` to the device addr, read `local_addr().ip()`.
