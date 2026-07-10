@@ -1,0 +1,53 @@
+# castfan configuration — copy to castfan.toml (or /etc/castfan/castfan.toml)
+# and run:  castfan-daemon --config castfan.toml
+#
+# Runtime slider changes (volume/delay/enabled) are persisted to a separate
+# state file; this file is never rewritten by the daemon.
+
+[daemon]
+# HTTP bind address: REST API + web UI + the audio streams the Cast devices
+# fetch. Cast devices must be able to reach this port on your LAN.
+bind = "0.0.0.0:8977"
+
+# Delay applied to ALL devices, in milliseconds. It exists so per-device
+# trim can go negative (a device can play up to base_delay_ms *earlier*
+# than the group). 3000 is a good default.
+base_delay_ms = 3000
+
+# Audio ring buffer length in seconds (bounds the maximum total delay;
+# per-device delay can go up to buffer - 5 s minus the base delay).
+buffer_seconds = 60
+
+# Host (IP or name) Cast devices use to reach this daemon's stream URLs.
+# Leave unset to autodetect the right LAN address per device (recommended);
+# set it explicitly on multi-homed hosts if autodetection picks wrong.
+#advertise_host = "192.168.1.10"
+
+# Where runtime slider changes are saved.
+# Default: castfan.state.toml next to this config file.
+#state_file = "/var/lib/castfan/castfan.state.toml"
+
+[spotify]
+# Name shown in the Spotify device picker (Premium account required).
+device_name = "Whole Home"
+
+# Spotify stream bitrate: 96, 160 or 320 kbit/s.
+bitrate = 320
+
+# Credential cache directory.
+# Default: $XDG_CACHE_HOME/castfan (usually ~/.cache/castfan).
+#cache_dir = "/var/lib/castfan/cache"
+
+# One block per Cast device. `name` must exactly match the device's friendly
+# name as it appears in the Google Home app (mDNS `fn` property).
+[[devices]]
+name = "Kitchen speaker"
+enabled = true
+volume = 0.6      # 0.0–1.0 (Cast receiver volume, no DSP)
+delay_ms = 0      # relative to base_delay_ms; negative = earlier than group
+
+[[devices]]
+name = "Living Room TV"
+enabled = true
+volume = 0.4
+delay_ms = 120

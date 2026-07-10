@@ -1,2 +1,257 @@
-<!-- Placeholder — replaced by the real web UI during implementation. -->
-<h1>castfan</h1>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>castfan</title>
+<style>
+  :root {
+    --bg: #f4f4f6; --card: #ffffff; --text: #17181c; --muted: #6b7280;
+    --line: #e5e7eb; --accent: #16a34a; --warn: #d97706; --bad: #dc2626;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #101114; --card: #1a1c21; --text: #e8e9ec; --muted: #9aa1ab; --line: #2a2d34; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 640px; margin: 0 auto; padding: 16px 12px 48px; }
+  header { display: flex; align-items: center; gap: 10px; padding: 8px 4px 16px; }
+  header h1 { font-size: 20px; margin: 0; letter-spacing: .3px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--bad); transition: background .3s; }
+  .dot.ok { background: var(--accent); }
+  .dot.retry { background: var(--warn); }
+  .hint { color: var(--muted); font-size: 12.5px; margin-left: auto; }
+
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 14px 16px; margin-bottom: 12px;
+  }
+  #np { display: flex; gap: 14px; align-items: center; min-height: 64px; }
+  #np img {
+    width: 64px; height: 64px; border-radius: 8px; object-fit: cover;
+    background: var(--line); flex: none;
+  }
+  #np .noart {
+    width: 64px; height: 64px; border-radius: 8px; background: var(--line);
+    display: flex; align-items: center; justify-content: center; font-size: 26px; flex: none;
+  }
+  #np .meta { min-width: 0; }
+  #np .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #np .sub { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .badge {
+    display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--muted); margin-top: 4px;
+  }
+  .badge.playing { color: var(--accent); border-color: var(--accent); }
+
+  .device .top { display: flex; align-items: center; gap: 10px; }
+  .device .name { font-weight: 600; }
+  .device .state { color: var(--muted); font-size: 12.5px; }
+  .device .state.hijacked { color: var(--warn); }
+  .device .top .spacer { flex: 1; }
+  .device.off .controls { opacity: .45; pointer-events: none; }
+  .controls { margin-top: 10px; display: grid; gap: 10px; }
+  .ctl { display: grid; grid-template-columns: 58px 1fr 64px; align-items: center; gap: 10px; }
+  .ctl label { color: var(--muted); font-size: 12.5px; }
+  .ctl output { font-variant-numeric: tabular-nums; font-size: 13px; text-align: right; }
+  input[type=range] { width: 100%; accent-color: var(--accent); height: 22px; }
+  input[type=number] {
+    width: 100%; background: transparent; color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 3px 6px; font: inherit; font-size: 13px; text-align: right;
+  }
+  .delayhint { grid-column: 2; color: var(--muted); font-size: 11px; margin-top: -8px; text-align: center; }
+
+  .switch { position: relative; width: 42px; height: 24px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch span {
+    position: absolute; inset: 0; border-radius: 999px; background: var(--line);
+    transition: background .15s; cursor: pointer;
+  }
+  .switch span::before {
+    content: ""; position: absolute; width: 18px; height: 18px; border-radius: 50%;
+    background: #fff; top: 3px; left: 3px; transition: transform .15s;
+    box-shadow: 0 1px 2px rgba(0,0,0,.35);
+  }
+  .switch input:checked + span { background: var(--accent); }
+  .switch input:checked + span::before { transform: translateX(18px); }
+  #empty { color: var(--muted); text-align: center; padding: 32px 0; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="dot" id="dot"></div>
+    <h1>castfan</h1>
+    <span class="hint" id="daemon-hint"></span>
+  </header>
+
+  <div class="card" id="np" hidden>
+    <img id="np-art" alt="" hidden>
+    <div class="noart" id="np-noart">♪</div>
+    <div class="meta">
+      <div class="title" id="np-title">Nothing playing</div>
+      <div class="sub" id="np-sub"></div>
+      <span class="badge" id="np-state">idle</span>
+    </div>
+  </div>
+
+  <div id="devices"></div>
+  <div id="empty" hidden>No devices configured — add some to castfan.toml.</div>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const stateLabels = {
+  disabled: "Disabled", discovering: "Searching…", connecting: "Connecting…",
+  connected: "Connected", reconnecting: "Reconnecting…", hijacked: "Taken over — toggle to reclaim",
+};
+let bounds = { min: -3000, max: 27000 };
+const rows = new Map();          // id → row refs
+const interacting = new Map();   // "id:ctl" → expiry timestamp (echo suppression)
+const debounces = new Map();     // "id:ctl" → timer
+
+function busy(key)   { const t = interacting.get(key); return t === true || (t && Date.now() < t); }
+function hold(key)   { interacting.set(key, true); }
+function release(key){ interacting.set(key, Date.now() + 400); }
+
+async function post(id, what, body) {
+  try {
+    const res = await fetch(`/api/devices/${encodeURIComponent(id)}/${what}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    if (!res.ok) console.warn("POST", what, await res.text());
+  } catch (e) { console.warn("POST failed", e); }
+}
+function debouncedPost(key, ms, fn) {
+  clearTimeout(debounces.get(key));
+  debounces.set(key, setTimeout(fn, ms));
+}
+
+function makeRow(d) {
+  const el = document.createElement("div");
+  el.className = "card device";
+  el.innerHTML = `
+    <div class="top">
+      <span class="name"></span><span class="state"></span><span class="spacer"></span>
+      <label class="switch"><input type="checkbox"><span></span></label>
+    </div>
+    <div class="controls">
+      <div class="ctl">
+        <label>Volume</label>
+        <input type="range" min="0" max="100" step="1" class="vol">
+        <output class="vol-out"></output>
+      </div>
+      <div class="ctl">
+        <label>Delay</label>
+        <input type="range" step="10" class="delay">
+        <input type="number" step="10" class="delay-num">
+      </div>
+      <div class="delayhint">earlier ⟵ 0 ⟶ later (ms)</div>
+    </div>`;
+  const r = {
+    el,
+    name: el.querySelector(".name"), state: el.querySelector(".state"),
+    toggle: el.querySelector(".switch input"),
+    vol: el.querySelector(".vol"), volOut: el.querySelector(".vol-out"),
+    delay: el.querySelector(".delay"), delayNum: el.querySelector(".delay-num"),
+  };
+  r.delay.min = r.delayNum.min = bounds.min;
+  r.delay.max = r.delayNum.max = bounds.max;
+
+  r.toggle.addEventListener("change", () => post(d.id, "enabled", { on: r.toggle.checked }));
+
+  const volKey = d.id + ":vol", delKey = d.id + ":delay";
+  const sendVol = () => post(d.id, "volume", { v: r.vol.valueAsNumber / 100 });
+  r.vol.addEventListener("pointerdown", () => hold(volKey));
+  r.vol.addEventListener("pointerup", () => { release(volKey); sendVol(); });
+  r.vol.addEventListener("input", () => {
+    hold(volKey);
+    r.volOut.textContent = r.vol.value + "%";
+    debouncedPost(volKey, 120, sendVol);
+  });
+
+  const sendDelay = (v) => post(d.id, "delay", { ms: Math.round(v) });
+  r.delay.addEventListener("pointerdown", () => hold(delKey));
+  r.delay.addEventListener("pointerup", () => { release(delKey); sendDelay(r.delay.valueAsNumber); });
+  r.delay.addEventListener("input", () => {
+    hold(delKey);
+    r.delayNum.value = r.delay.value;
+    debouncedPost(delKey, 120, () => sendDelay(r.delay.valueAsNumber));
+  });
+  r.delayNum.addEventListener("change", () => {
+    const v = Math.min(bounds.max, Math.max(bounds.min, r.delayNum.valueAsNumber || 0));
+    r.delayNum.value = v; r.delay.value = v;
+    release(delKey); sendDelay(v);
+  });
+  return r;
+}
+
+function updateRow(d) {
+  let r = rows.get(d.id);
+  if (!r) { r = makeRow(d); rows.set(d.id, r); $("devices").appendChild(r.el); }
+  r.name.textContent = d.name;
+  r.state.textContent = stateLabels[d.state] || d.state;
+  r.state.classList.toggle("hijacked", d.state === "hijacked");
+  r.el.classList.toggle("off", !d.enabled);
+  r.toggle.checked = d.enabled;
+  if (!busy(d.id + ":vol")) {
+    r.vol.value = Math.round(d.volume * 100);
+    r.volOut.textContent = r.vol.value + "%";
+  }
+  if (!busy(d.id + ":delay")) { r.delay.value = d.delay_ms; r.delayNum.value = d.delay_ms; }
+  $("empty").hidden = rows.size > 0;
+}
+
+function updateNowPlaying(np) {
+  $("np").hidden = false;
+  const art = $("np-art"), noart = $("np-noart");
+  if (np.art_url) { art.src = np.art_url; art.hidden = false; noart.style.display = "none"; }
+  else { art.hidden = true; noart.style.display = "flex"; }
+  $("np-title").textContent = np.title || "Nothing playing";
+  $("np-sub").textContent = [np.artist, np.album].filter(Boolean).join(" — ");
+  const badge = $("np-state");
+  badge.textContent = np.state;
+  badge.classList.toggle("playing", np.state === "playing");
+}
+
+function applyBounds() {
+  for (const r of rows.values()) {
+    r.delay.min = r.delayNum.min = bounds.min;
+    r.delay.max = r.delayNum.max = bounds.max;
+  }
+}
+
+async function initialFetch() {
+  try {
+    const h = await (await fetch("/api/health")).json();
+    bounds = { min: h.delay_min_ms, max: h.delay_max_ms };
+    $("daemon-hint").textContent = `${h.spotify_device_name} · v${h.version}`;
+    applyBounds();
+    (await (await fetch("/api/devices")).json()).forEach(updateRow);
+    updateNowPlaying(await (await fetch("/api/now-playing")).json());
+  } catch (e) { console.warn("initial fetch failed", e); }
+}
+
+function connectSSE() {
+  const es = new EventSource("/api/events");
+  es.onopen = () => { $("dot").className = "dot ok"; initialFetch(); };
+  es.onerror = () => { $("dot").className = "dot retry"; };
+  es.onmessage = (m) => {
+    try {
+      const ev = JSON.parse(m.data);
+      if (ev.type === "device_changed") updateRow(ev.device);
+      else if (ev.type === "now_playing_changed") updateNowPlaying(ev.now_playing);
+    } catch (e) { console.warn("bad event", e); }
+  };
+}
+
+initialFetch();
+connectSSE();
+</script>
+</body>
+</html>

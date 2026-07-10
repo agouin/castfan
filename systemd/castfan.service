@@ -1,0 +1,34 @@
+# castfan daemon — Spotify Connect → multi-Cast fan-out
+#
+# Install:
+#   sudo useradd --system --home /var/lib/castfan --create-home castfan
+#   sudo install -Dm755 target/release/castfan-daemon /usr/local/bin/castfan-daemon
+#   sudo install -Dm644 config.example.toml /etc/castfan/castfan.toml   # then edit
+#   sudo install -Dm644 systemd/castfan.service /etc/systemd/system/castfan.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now castfan
+#
+# The state file and Spotify credential cache land in /var/lib/castfan.
+
+[Unit]
+Description=castfan — Spotify Connect to Google Cast fan-out
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=castfan
+ExecStart=/usr/local/bin/castfan-daemon --config /etc/castfan/castfan.toml
+Environment=XDG_CACHE_HOME=/var/lib/castfan
+WorkingDirectory=/var/lib/castfan
+Restart=on-failure
+RestartSec=5
+
+# Hardening (keep network; audio streaming needs nothing else).
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/castfan /etc/castfan
+
+[Install]
+WantedBy=multi-user.target

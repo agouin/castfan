@@ -214,7 +214,7 @@ impl RingClock {
             }
 
             ticks += 1;
-            if ticks % 1000 == 0 {
+            if ticks.is_multiple_of(1000) {
                 tracing::debug!(
                     write_frame = self.ring.write_frame(),
                     queued_samples = self.queued_samples.load(Ordering::Relaxed),
