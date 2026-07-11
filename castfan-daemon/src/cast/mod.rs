@@ -180,9 +180,12 @@ async fn watch_session(
     shutdown: CancellationToken,
     cmd_tx: std::sync::mpsc::Sender<Cmd>,
     base_delay_ms: u64,
+    // What the session's initial LOAD will carry — reload only on tracks
+    // that differ from this (covers connecting before any music played).
+    initial_track: (Option<String>, Option<String>),
 ) {
     let mut rx = bus.subscribe();
-    let mut last_track: Option<(Option<String>, Option<String>)> = None;
+    let mut last_track = initial_track;
     let mut reload_at: Option<tokio::time::Instant> = None;
     let mut last_reload = tokio::time::Instant::now() - METADATA_RELOAD_MIN_INTERVAL;
     loop {
@@ -218,23 +221,17 @@ async fn watch_session(
                 }
                 Ok(ApiEvent::NowPlayingChanged { now_playing }) if device.metadata => {
                     let track = (now_playing.title.clone(), now_playing.artist.clone());
-                    if track.0.is_some() && last_track.as_ref() != Some(&track) {
-                        let first = last_track.is_none();
-                        last_track = Some(track);
-                        // The initial LOAD already carried the current
-                        // track; only re-LOAD on subsequent changes.
-                        if !first {
-                            let total_ms =
-                                (base_delay_ms as i64 + device.delay_ms()).max(0) as u64;
-                            tracing::info!(
-                                device = %device.id,
-                                in_ms = total_ms,
-                                "track changed; scheduling metadata re-LOAD"
-                            );
-                            reload_at = Some(
-                                tokio::time::Instant::now() + Duration::from_millis(total_ms),
-                            );
-                        }
+                    if track.0.is_some() && track != last_track {
+                        last_track = track;
+                        let total_ms =
+                            (base_delay_ms as i64 + device.delay_ms()).max(0) as u64;
+                        tracing::info!(
+                            device = %device.id,
+                            in_ms = total_ms,
+                            "track changed; scheduling metadata re-LOAD"
+                        );
+                        reload_at =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(total_ms));
                     }
                 }
                 Ok(_) => {}
@@ -282,12 +279,17 @@ async fn supervise(
         let stream_url_base =
             stream_url_base(opts.advertise_host.as_deref(), addr, opts.http_port, &device.id);
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let initial_track = {
+            let np = opts.now_playing.lock();
+            (np.title.clone(), np.artist.clone())
+        };
         let watcher = tokio::spawn(watch_session(
             device.clone(),
             bus.clone(),
             shutdown.clone(),
             cmd_tx,
             registry.base_delay_ms,
+            initial_track,
         ));
         let params = SessionParams {
             device: device.clone(),

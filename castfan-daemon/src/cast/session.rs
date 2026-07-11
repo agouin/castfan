@@ -181,9 +181,15 @@ fn session_inner(
             }
             Ok(ChannelMessage::Connection(_)) => {}
             Ok(ChannelMessage::Receiver(ReceiverResponse::Status(status))) => {
+                // Devices broadcast standby wake-up statuses with EMPTY
+                // application lists during launch; those get queued while
+                // our blocking connect/LOAD calls run and arrive here right
+                // after — they are stale, not a hijack. A real takeover
+                // shows another app (and a user-initiated stop arrives as
+                // ConnectionResponse::Close / media Interrupted).
                 let ours = status.applications.iter().any(|a| a.session_id == app.session_id);
-                if !ours {
-                    tracing::warn!(device = %device_id, "our app vanished from receiver status");
+                if !status.applications.is_empty() && !ours {
+                    tracing::warn!(device = %device_id, "another app took over the receiver");
                     return Ok(SessionEnd::Hijacked);
                 }
                 if let Some(level) = status.volume.level {
