@@ -9,8 +9,17 @@
 //! latency (there is no socket read timeout API); latency-sensitive volume
 //! changes therefore bypass this thread via transient connections (see
 //! `cast::apply_volume`).
+//!
+//! rust_cast exposes no socket timeout, so a silently-dead peer (power cut,
+//! IP change) blocks `receive()` indefinitely. The thread reports liveness
+//! through an `activity` timestamp; the supervisor abandons unresponsive
+//! threads (they die whenever the kernel gives up on the socket) and starts
+//! a fresh session — which is why sessions run on plain detached threads,
+//! never `spawn_blocking` (an abandoned blocking task would stall runtime
+//! shutdown forever).
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
@@ -24,7 +33,8 @@ use rust_cast::channels::receiver::{CastDeviceApp, ReceiverResponse};
 use rust_cast::errors::Error as CastError;
 use rust_cast::{CastDevice, ChannelMessage};
 
-use crate::registry::Registry;
+use super::now_secs;
+use crate::registry::{Device, Registry};
 
 /// The crate keeps its DEFAULT_RECEIVER_ID private.
 const RECEIVER_0: &str = "receiver-0";
@@ -46,19 +56,25 @@ pub enum SessionEnd {
 }
 
 pub struct SessionParams {
-    pub device_id: String,
+    pub device: Arc<Device>,
     pub addr: SocketAddr,
     /// Full stream URL including the cache-busting nonce.
     pub stream_url: String,
     /// Shown on device displays (the Spotify device name).
     pub stream_title: String,
-    pub initial_volume: f32,
 }
 
-/// Blocking; run via `spawn_blocking`. Marks the device `Connected` in the
-/// registry once media is loaded.
-pub fn run_session(registry: Arc<Registry>, params: SessionParams, cmds: Receiver<Cmd>) -> SessionEnd {
-    match session_inner(&registry, &params, &cmds) {
+/// Blocking; run on a dedicated detached thread. Marks the device
+/// `Connected` in the registry once media is loaded. Bumps `activity`
+/// (unix seconds) around every blocking step so the supervisor can detect
+/// a wedged connection.
+pub fn run_session(
+    registry: Arc<Registry>,
+    params: SessionParams,
+    cmds: Receiver<Cmd>,
+    activity: Arc<AtomicU64>,
+) -> SessionEnd {
+    match session_inner(&registry, &params, &cmds, &activity) {
         Ok(end) => end,
         Err(e) => SessionEnd::Error(e.to_string()),
     }
@@ -68,16 +84,23 @@ fn session_inner(
     registry: &Registry,
     params: &SessionParams,
     cmds: &Receiver<Cmd>,
+    activity: &AtomicU64,
 ) -> Result<SessionEnd, CastError> {
+    let device_id = params.device.id.as_str();
+    let touch = || activity.store(now_secs(), Ordering::Relaxed);
+
+    touch();
     // Real Cast devices use self-signed certs; the verifying connect cannot work.
     let device =
         CastDevice::connect_without_host_verification(params.addr.ip().to_string(), params.addr.port())?;
     device.connection.connect(RECEIVER_0)?;
     device.heartbeat.ping()?;
+    touch();
 
     let app = device.receiver.launch_app(&CastDeviceApp::DefaultMediaReceiver)?;
     // Media commands are NAKed without a virtual connection to the app.
     device.connection.connect(app.transport_id.as_str())?;
+    touch();
 
     let media = Media {
         content_id: params.stream_url.clone(),
@@ -92,30 +115,35 @@ fn session_inner(
     device
         .media
         .load(app.transport_id.as_str(), app.session_id.as_str(), &media)?;
-    device.receiver.set_volume(params.initial_volume)?;
-    registry.set_state(&params.device_id, DeviceState::Connected);
-    tracing::info!(device = %params.device_id, url = %params.stream_url, "cast session up");
+    touch();
+    // Volume read at apply time (not captured at spawn) so a change made
+    // while we were connecting still lands.
+    device.receiver.set_volume(params.device.volume())?;
+    registry.set_state(device_id, DeviceState::Connected);
+    tracing::info!(device = %device_id, url = %params.stream_url, "cast session up");
 
     loop {
         // Blocks until the next inbound message (device PINGs every ~5 s).
-        match device.receive() {
+        let received = device.receive();
+        touch();
+        match received {
             Ok(ChannelMessage::Heartbeat(HeartbeatResponse::Ping)) => {
                 device.heartbeat.pong()?;
             }
             Ok(ChannelMessage::Heartbeat(_)) => {}
             Ok(ChannelMessage::Connection(ConnectionResponse::Close)) => {
-                tracing::warn!(device = %params.device_id, "transport closed by receiver");
+                tracing::warn!(device = %device_id, "transport closed by receiver");
                 return Ok(SessionEnd::Hijacked);
             }
             Ok(ChannelMessage::Connection(_)) => {}
             Ok(ChannelMessage::Receiver(ReceiverResponse::Status(status))) => {
                 let ours = status.applications.iter().any(|a| a.session_id == app.session_id);
                 if !ours {
-                    tracing::warn!(device = %params.device_id, "our app vanished from receiver status");
+                    tracing::warn!(device = %device_id, "our app vanished from receiver status");
                     return Ok(SessionEnd::Hijacked);
                 }
                 if let Some(level) = status.volume.level {
-                    registry.observe_volume(&params.device_id, level);
+                    registry.observe_volume(device_id, level);
                 }
             }
             Ok(ChannelMessage::Receiver(_)) => {}
@@ -125,7 +153,7 @@ fn session_inner(
                         match entry.idle_reason {
                             Some(IdleReason::Cancelled) | Some(IdleReason::Interrupted) => {
                                 // Someone loaded other media into our session.
-                                tracing::warn!(device = %params.device_id, reason = ?entry.idle_reason, "media replaced");
+                                tracing::warn!(device = %device_id, reason = ?entry.idle_reason, "media replaced");
                                 return Ok(SessionEnd::Hijacked);
                             }
                             Some(IdleReason::Finished) | Some(IdleReason::Error) => {
@@ -143,7 +171,7 @@ fn session_inner(
             }
             Ok(ChannelMessage::Media(_)) | Ok(ChannelMessage::Raw(_)) => {}
             Err(e @ CastError::Io(_)) => return Err(e),
-            Err(e) => tracing::warn!(device = %params.device_id, "cast receive error: {e}"),
+            Err(e) => tracing::warn!(device = %device_id, "cast receive error: {e}"),
         }
 
         // Commands run on THIS thread only (see module docs).

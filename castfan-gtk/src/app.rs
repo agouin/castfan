@@ -291,6 +291,23 @@ impl Component for App {
                 self.delay_bounds = (health.delay_min_ms as f64, health.delay_max_ms as f64);
                 self.devices
                     .broadcast(RowMsg::SetBounds(self.delay_bounds.0, self.delay_bounds.1));
+                // Drop rows for devices that no longer exist (daemon config
+                // changed across a reconnect).
+                let known: std::collections::HashSet<String> =
+                    devices.iter().map(|d| d.id.clone()).collect();
+                let stale: Vec<usize> = self
+                    .devices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !known.contains(&r.info.id))
+                    .map(|(i, _)| i)
+                    .collect();
+                if !stale.is_empty() {
+                    let mut guard = self.devices.guard();
+                    for i in stale.into_iter().rev() {
+                        guard.remove(i);
+                    }
+                }
                 for d in devices {
                     self.apply_device(d);
                 }

@@ -35,7 +35,10 @@ struct ReaderState {
     ring: Arc<RingBuffer>,
     device: Arc<Device>,
     base_delay_ms: u64,
-    pos: u64,
+    /// Logical frame position. Negative = "before daemon start": those
+    /// frames are synthesized as silence so delay jumps stay calibrated
+    /// even when they reach past the beginning of history.
+    pos: i64,
     last_delay_ms: Option<i64>,
     header_sent: bool,
 }
@@ -75,35 +78,47 @@ pub fn wav_stream(
             match st.last_delay_ms {
                 None => {
                     // Fresh connection: prime the device with the full
-                    // backlog. (Right after daemon start the ring may hold
-                    // less than `total`; the device is then under-primed
-                    // until the next re-LOAD — acceptable.)
-                    st.pos = st.ring.write_frame().saturating_sub(st.total_frames(delay_ms));
+                    // backlog. Right after daemon start there is less
+                    // history than `total`; the shortfall is emitted as
+                    // pre-start silence (pos < 0) so calibration holds.
+                    st.pos = st.ring.write_frame() as i64 - st.total_frames(delay_ms) as i64;
                     st.last_delay_ms = Some(delay_ms);
                 }
                 Some(prev) if prev != delay_ms => {
                     // Knob moved: relative jump, keep device buffer intact.
-                    let delta = ms_to_frames(delay_ms - prev);
-                    st.pos = (st.pos as i128 - delta as i128).max(0) as u64;
+                    st.pos -= ms_to_frames(delay_ms - prev);
                     st.last_delay_ms = Some(delay_ms);
                 }
                 _ => {}
             }
 
-            match st.ring.read_at(st.pos, &mut buf) {
+            if st.pos < 0 {
+                // Pre-start frames exist only conceptually: pure silence.
+                let frames = CHUNK_FRAMES.min((-st.pos) as usize);
+                st.pos += frames as i64;
+                return Some((Ok(wav::samples_to_bytes(&vec![0i16; frames * CHANNELS])), st));
+            }
+
+            match st.ring.read_at(st.pos as u64, &mut buf) {
                 ReadResult::Ok(frames) => {
-                    st.pos += frames as u64;
+                    st.pos += frames as i64;
                     buf.truncate(frames * CHANNELS);
                     return Some((Ok(wav::samples_to_bytes(&buf)), st));
                 }
                 ReadResult::NotYetWritten => {
                     tokio::time::sleep(HEAD_POLL).await;
                 }
-                ReadResult::TooOld { .. } => {
+                ReadResult::TooOld { oldest } => {
                     // Fell out of the ring (client stalled >buffer). The
-                    // device buffer state is unknowable; re-prime.
+                    // device buffer state is unknowable; re-prime. Clamp to
+                    // `oldest` so this arm can never spin (even if config
+                    // ever allowed total delay ≥ ring capacity again).
                     tracing::warn!(device = %st.device.id, "stream reader fell behind; re-anchoring");
-                    st.pos = st.ring.write_frame().saturating_sub(st.total_frames(delay_ms));
+                    st.pos = st
+                        .ring
+                        .write_frame()
+                        .saturating_sub(st.total_frames(delay_ms))
+                        .max(oldest) as i64;
                 }
             }
         }
@@ -183,16 +198,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn delay_decrease_skips_forward_and_waits() {
-        let (ring, reg) = setup(1000); // base 1 s so -50 ms is in range
+        let (ring, reg) = setup(100);
         let device = reg.get("test").unwrap();
         ring.write(&pattern(0, 8820));
 
-        let mut s = Box::pin(wav_stream(ring.clone(), device.clone(), 1000));
+        let mut s = Box::pin(wav_stream(ring.clone(), device.clone(), 100));
         s.next().await.unwrap().unwrap(); // header
-        // Anchor: total = 1 s > written 200 ms → pos = 0; drains everything.
-        let chunk = s.next().await.unwrap().unwrap();
-        assert_eq!(chunk.len(), 4410 * CHANNELS * 2);
-        let chunk = s.next().await.unwrap().unwrap();
+        let chunk = s.next().await.unwrap().unwrap(); // backlog 4410..8820
         assert_eq!(chunk.len(), 4410 * CHANNELS * 2);
 
         // -50 ms: skip 2205 frames ahead of the head → stalls until the
@@ -202,5 +214,25 @@ mod tests {
         ring.write(&pattern(11025, 100));
         let chunk = s.next().await.unwrap().unwrap();
         assert_eq!(chunk, wav::samples_to_bytes(&pattern(11025, 100)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn under_primed_start_emits_pre_start_silence() {
+        let (ring, reg) = setup(100); // wants 4410 frames of backlog…
+        let device = reg.get("test").unwrap();
+        ring.write(&pattern(0, 2205)); // …but only 2205 exist yet
+
+        let mut s = Box::pin(wav_stream(ring.clone(), device, 100));
+        s.next().await.unwrap().unwrap(); // header
+
+        // The missing history is synthesized as silence, keeping the
+        // device primed with exactly `total` frames.
+        let chunk = s.next().await.unwrap().unwrap();
+        assert_eq!(chunk.len(), 2205 * CHANNELS * 2);
+        assert!(chunk.iter().all(|&b| b == 0));
+
+        // Then the real audio from frame 0.
+        let chunk = s.next().await.unwrap().unwrap();
+        assert_eq!(chunk, wav::samples_to_bytes(&pattern(0, 2205)));
     }
 }

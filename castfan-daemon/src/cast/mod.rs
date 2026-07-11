@@ -5,6 +5,7 @@
 pub mod session;
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,13 @@ use crate::registry::{Device, Registry};
 use session::{Cmd, SessionEnd, SessionParams};
 
 const GOOGLECAST: &str = "_googlecast._tcp.local.";
+
+pub(crate) fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 pub struct CastOptions {
     /// Config override for the host part of stream URLs; autodetected
@@ -111,6 +119,12 @@ async fn discovery_task(registry: Arc<Registry>, shutdown: CancellationToken) {
                     Err(e) => {
                         tracing::warn!("mdns receive failed: {e}; restarting browser");
                         let _ = daemon.shutdown();
+                        // Backoff so a persistently broken daemon can't
+                        // rebuild in a tight loop.
+                        tokio::select! {
+                            _ = shutdown.cancelled() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        }
                         break;
                     }
                 }
@@ -220,17 +234,13 @@ async fn supervise(
             cmd_tx,
         ));
         let params = SessionParams {
-            device_id: device.id.clone(),
+            device: device.clone(),
             addr,
             stream_url,
             stream_title: opts.stream_title.clone(),
-            initial_volume: device.volume(),
         };
-        let reg = registry.clone();
         let started = Instant::now();
-        let end = tokio::task::spawn_blocking(move || session::run_session(reg, params, cmd_rx))
-            .await
-            .unwrap_or_else(|e| SessionEnd::Error(format!("session task panicked: {e}")));
+        let end = run_session_watched(registry.clone(), &device, params, cmd_rx, &shutdown).await;
         watcher.abort();
 
         if shutdown.is_cancelled() {
@@ -266,31 +276,100 @@ async fn supervise(
     }
 }
 
+/// Run one session on a detached OS thread, watching its liveness.
+///
+/// rust_cast has no socket timeouts, so a silently-dead peer wedges the
+/// thread in `receive()` forever. Cast devices PING every ~5 s: no activity
+/// for 30 s after connect (150 s during connect, where the OS TCP connect
+/// timeout rules) means the connection is dead — abandon the thread (it
+/// exits whenever the kernel notices; it must NOT be a `spawn_blocking`
+/// task or runtime shutdown would wait on it) and let the supervisor retry.
+async fn run_session_watched(
+    registry: Arc<Registry>,
+    device: &Arc<Device>,
+    params: SessionParams,
+    cmd_rx: std::sync::mpsc::Receiver<Cmd>,
+    shutdown: &CancellationToken,
+) -> SessionEnd {
+    let activity = Arc::new(AtomicU64::new(now_secs()));
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let thread = std::thread::Builder::new().name(format!("cast-{}", device.id)).spawn({
+        let activity = activity.clone();
+        move || {
+            let _ = done_tx.send(session::run_session(registry, params, cmd_rx, activity));
+        }
+    });
+    if let Err(e) = thread {
+        return SessionEnd::Error(format!("failed to spawn session thread: {e}"));
+    }
+
+    loop {
+        tokio::select! {
+            end = &mut done_rx => {
+                return end.unwrap_or_else(|_| SessionEnd::Error("session thread died".into()));
+            }
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                let idle = now_secs().saturating_sub(activity.load(Ordering::Relaxed));
+                let limit = if device.state() == DeviceState::Connected { 30 } else { 150 };
+                if idle > limit {
+                    tracing::warn!(
+                        device = %device.id,
+                        idle_s = idle,
+                        "session unresponsive; abandoning its thread and reconnecting"
+                    );
+                    return SessionEnd::Error(format!("watchdog: no traffic for {idle}s"));
+                }
+            }
+            _ = shutdown.cancelled() => {
+                // watch_quit already queued Cmd::Quit; give the thread a
+                // moment to stop the receiver app, then move on (it is
+                // detached — it cannot block process exit).
+                return match tokio::time::timeout(Duration::from_secs(3), &mut done_rx).await {
+                    Ok(end) => end.unwrap_or(SessionEnd::Quit),
+                    Err(_) => SessionEnd::Quit,
+                };
+            }
+        }
+    }
+}
+
 /// Latency-sensitive volume path: the persistent session thread only wakes
 /// on inbound traffic (≤ ~5 s), so API volume changes are applied through a
 /// short-lived dedicated connection instead. Latest value wins.
 async fn volume_applier(device: Arc<Device>, bus: Bus, shutdown: CancellationToken) {
     let mut rx = bus.subscribe();
     let mut last_applied: Option<f32> = None;
+    let mut retry = false;
     loop {
-        let relevant = tokio::select! {
-            _ = shutdown.cancelled() => return,
-            ev = rx.recv() => match ev {
-                Ok(ApiEvent::DeviceChanged { device: d }) if d.id == device.id => true,
-                Ok(_) => false,
-                Err(RecvError::Lagged(_)) => true,
-                Err(RecvError::Closed) => return,
+        if retry {
+            // A failed apply re-checks shortly instead of waiting for the
+            // next event (which might never come).
+            retry = false;
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
-        };
-        if !relevant {
-            continue;
+        } else {
+            let relevant = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                ev = rx.recv() => match ev {
+                    Ok(ApiEvent::DeviceChanged { device: d }) if d.id == device.id => true,
+                    Ok(_) => false,
+                    Err(RecvError::Lagged(_)) => true,
+                    Err(RecvError::Closed) => return,
+                }
+            };
+            if !relevant {
+                continue;
+            }
         }
         if device.state() != DeviceState::Connected {
             last_applied = None;
             continue;
         }
         if last_applied.is_none() {
-            // Session just connected and applied the initial volume itself.
+            // Session just connected; it applied the registry volume itself
+            // at LOAD time (it reads the value late, not at spawn).
             last_applied = Some(device.volume());
             continue;
         }
@@ -308,15 +387,30 @@ async fn volume_applier(device: Arc<Device>, bus: Bus, shutdown: CancellationTok
         while rx.try_recv().is_ok() {}
         let v = device.volume();
         let Some(addr) = device.addr() else { continue };
-        let id = device.id.clone();
-        match tokio::task::spawn_blocking(move || apply_volume(addr, v)).await {
-            Ok(Ok(())) => {
-                tracing::debug!(device = %id, volume = v, "volume applied");
+        match apply_volume_detached(addr, v).await {
+            Ok(()) => {
+                tracing::debug!(device = %device.id, volume = v, "volume applied");
                 last_applied = Some(v);
             }
-            Ok(Err(e)) => tracing::warn!(device = %id, "volume apply failed: {e}"),
-            Err(e) => tracing::warn!(device = %id, "volume apply task failed: {e}"),
+            Err(e) => {
+                tracing::warn!(device = %device.id, "volume apply failed: {e}; will retry");
+                retry = true;
+            }
         }
+    }
+}
+
+/// Apply on a detached thread with a deadline — a dead device must neither
+/// block the applier nor leave blocking work for runtime shutdown to await.
+async fn apply_volume_detached(addr: SocketAddr, v: f32) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(apply_volume(addr, v).map_err(|e| e.to_string()));
+    });
+    match tokio::time::timeout(Duration::from_secs(10), rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("volume thread died".into()),
+        Err(_) => Err("timed out".into()),
     }
 }
 

@@ -19,7 +19,21 @@ impl Client {
         while base.ends_with('/') {
             base.pop();
         }
-        Client { base, http: reqwest::Client::new() }
+        // read_timeout doubles as SSE staleness detection: the daemon sends
+        // keep-alives every 15 s, so 45 s of silence means the connection is
+        // dead (silent partition) and the subscription loop reconnects.
+        // Whole-request deadlines are per-request (REST only) — a global
+        // timeout would kill the endless SSE response.
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .read_timeout(std::time::Duration::from_secs(45))
+            .build()
+            .expect("building HTTP client");
+        Client { base, http }
+    }
+
+    fn rest_timeout() -> std::time::Duration {
+        std::time::Duration::from_secs(10)
     }
 
     pub fn base(&self) -> &str {
@@ -30,6 +44,7 @@ impl Client {
         Ok(self
             .http
             .get(format!("{}{path}", self.base))
+            .timeout(Self::rest_timeout())
             .send()
             .await?
             .error_for_status()?
@@ -41,6 +56,7 @@ impl Client {
         let res = self
             .http
             .post(format!("{}{path}", self.base))
+            .timeout(Self::rest_timeout())
             .json(body)
             .send()
             .await?;
@@ -82,6 +98,7 @@ impl Client {
         Ok(self
             .http
             .get(url)
+            .timeout(Self::rest_timeout())
             .send()
             .await?
             .error_for_status()?
@@ -107,12 +124,16 @@ impl Client {
         on_open();
 
         let mut stream = res.bytes_stream();
-        let mut buf = String::new();
+        // Buffer BYTES and only decode complete blocks: an event's UTF-8 can
+        // be split across network chunks, and the block delimiter (\n\n) is
+        // ASCII, so decoding per block is always safe.
+        let mut buf: Vec<u8> = Vec::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.context("reading event stream")?;
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buf.find("\n\n") {
-                let block: String = buf.drain(..pos + 2).collect();
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+                let block: Vec<u8> = buf.drain(..pos + 2).collect();
+                let block = String::from_utf8_lossy(&block);
                 for line in block.lines() {
                     // Keep-alives are comment lines starting with ':'.
                     if let Some(data) = line.strip_prefix("data:") {

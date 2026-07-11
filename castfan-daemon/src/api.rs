@@ -29,7 +29,6 @@ use castfan_types::{
 };
 use futures_util::stream::{self, Stream, StreamExt};
 use parking_lot::Mutex;
-use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::events::Bus;
@@ -49,13 +48,29 @@ pub struct AppState {
     /// Ends the otherwise-infinite WAV/SSE bodies on daemon shutdown —
     /// without this, axum's graceful shutdown waits on them forever.
     pub shutdown: CancellationToken,
+    /// Serializes state-file writes (save uses one fixed tmp path; two
+    /// concurrent API mutations must not interleave write and rename).
+    pub persist_lock: Mutex<()>,
 }
 
 impl AppState {
     fn persist(&self) {
+        let _guard = self.persist_lock.lock();
         if let Err(e) = self.registry.runtime_state().save(&self.state_path) {
             tracing::warn!("failed to persist state to {}: {e}", self.state_path.display());
         }
+    }
+
+    /// Current full state as self-contained events (SSE snapshot/resync).
+    fn snapshot_events(&self) -> std::collections::VecDeque<ApiEvent> {
+        self.registry
+            .snapshot()
+            .into_iter()
+            .map(|device| ApiEvent::DeviceChanged { device })
+            .chain(std::iter::once(ApiEvent::NowPlayingChanged {
+                now_playing: self.now_playing.lock().clone(),
+            }))
+            .collect()
     }
 }
 
@@ -169,24 +184,37 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Health> {
 async fn sse_events(
     State(st): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    struct SseState {
+        rx: tokio::sync::broadcast::Receiver<ApiEvent>,
+        /// Snapshot events queued for delivery: the initial state, and a
+        /// full re-sync whenever this receiver lagged the bus (events are
+        /// self-contained absolute states, so replaying is always safe).
+        backlog: std::collections::VecDeque<ApiEvent>,
+        app: Arc<AppState>,
+    }
+
     // Subscribe BEFORE snapshotting so no change can fall between the two
     // (a duplicate event is harmless — every event carries absolute state).
-    let live = BroadcastStream::new(st.bus.subscribe()).filter_map(|r| async move { r.ok() });
-    // The snapshot means a client never needs a separate initial fetch.
-    let initial: Vec<ApiEvent> = st
-        .registry
-        .snapshot()
-        .into_iter()
-        .map(|device| ApiEvent::DeviceChanged { device })
-        .chain(std::iter::once(ApiEvent::NowPlayingChanged {
-            now_playing: st.now_playing.lock().clone(),
-        }))
-        .collect();
+    let rx = st.bus.subscribe();
+    let backlog = st.snapshot_events();
 
-    let events = stream::iter(initial)
-        .chain(live)
-        .map(|ev| Ok(SseEvent::default().json_data(&ev).expect("ApiEvent serializes")))
-        .take_until(st.shutdown.clone().cancelled_owned());
+    let events = stream::unfold(SseState { rx, backlog, app: st.clone() }, |mut s| async move {
+        loop {
+            if let Some(ev) = s.backlog.pop_front() {
+                return Some((ev, s));
+            }
+            match s.rx.recv().await {
+                Ok(ev) => return Some((ev, s)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::debug!("SSE client lagged {n} events; re-syncing with snapshot");
+                    s.backlog = s.app.snapshot_events();
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    })
+    .map(|ev| Ok(SseEvent::default().json_data(&ev).expect("ApiEvent serializes")))
+    .take_until(st.shutdown.clone().cancelled_owned());
     Sse::new(events).keep_alive(KeepAlive::default())
 }
 
@@ -217,6 +245,7 @@ mod tests {
             state_path: std::env::temp_dir()
                 .join(format!("castfan-api-test-{}.toml", std::process::id())),
             shutdown: CancellationToken::new(),
+            persist_lock: Mutex::new(()),
         })
     }
 

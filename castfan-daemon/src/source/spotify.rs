@@ -173,6 +173,9 @@ struct ActiveSession {
     session: Session,
     /// Resolves when the spirc event loop ends (event pump aborts with it).
     task: tokio::task::JoinHandle<()>,
+    /// When the session came up — backoff resets only after it proves
+    /// healthy for a while, so connect-then-die flapping still escalates.
+    since: tokio::time::Instant,
 }
 
 /// Everything reused across session (re)starts.
@@ -220,7 +223,7 @@ async fn start_session(
         spirc_fut.await;
         pump.abort();
     });
-    Ok(ActiveSession { spirc, session, task })
+    Ok(ActiveSession { spirc, session, task, since: tokio::time::Instant::now() })
 }
 
 async fn stop_session(active: &mut Option<ActiveSession>) {
@@ -293,7 +296,6 @@ pub async fn run(
         tracing::info!("found cached Spotify credentials; connecting");
     }
     let mut backoff = Duration::from_secs(1);
-    let mut consecutive_failures = 0u32;
     let mut discovery_alive = true;
 
     loop {
@@ -303,23 +305,19 @@ pub async fn run(
                 Ok(s) => {
                     tracing::info!("Spotify Connect session up");
                     active = Some(s);
-                    backoff = Duration::from_secs(1);
-                    consecutive_failures = 0;
                 }
                 Err(e) => {
-                    consecutive_failures += 1;
-                    tracing::warn!("Spotify session failed ({consecutive_failures}x): {e:#}");
+                    tracing::warn!("Spotify session failed: {e:#} (retrying in {backoff:?})");
                     set_idle(&now_playing, &bus);
                     tokio::select! {
                         _ = shutdown.cancelled() => break,
                         _ = tokio::time::sleep(backoff) => {}
                     }
                     backoff = (backoff * 2).min(Duration::from_secs(30));
-                    // Retry cached credentials a few times (network blips),
-                    // then insist on a fresh picker selection.
-                    if consecutive_failures < 5 {
-                        pending = stack.cache.credentials();
-                    }
+                    // Always retry cached credentials (a network outage
+                    // must never permanently silence the daemon); a fresh
+                    // picker selection can interrupt at any time.
+                    pending = stack.cache.credentials();
                     continue;
                 }
             }
@@ -367,6 +365,9 @@ pub async fn run(
                 tracing::warn!("Spotify Connect session ended; will reconnect");
                 set_idle(&now_playing, &bus);
                 if let Some(s) = active.take() {
+                    if s.since.elapsed() > Duration::from_secs(60) {
+                        backoff = Duration::from_secs(1);
+                    }
                     s.session.shutdown();
                 }
                 tokio::select! {

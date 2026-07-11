@@ -55,14 +55,39 @@ async fn main() -> anyhow::Result<()> {
 
     let clock_task = tokio::spawn(clock.run(shutdown.clone()));
 
-    let spotify_task = tokio::spawn(source::spotify::run(
-        cfg.spotify.clone(),
-        cfg.cache_dir(),
-        queue,
-        bus.clone(),
-        now_playing.clone(),
-        shutdown.clone(),
-    ));
+    // Supervised: a setup-phase failure (zeroconf not ready at boot, cache
+    // dir permissions, …) must be loud and retried, not a silently dead
+    // subsystem in an otherwise healthy daemon.
+    let spotify_task = tokio::spawn({
+        let spotify_cfg = cfg.spotify.clone();
+        let cache_dir = cfg.cache_dir();
+        let bus = bus.clone();
+        let now_playing = now_playing.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            loop {
+                match source::spotify::run(
+                    spotify_cfg.clone(),
+                    cache_dir.clone(),
+                    queue.clone(),
+                    bus.clone(),
+                    now_playing.clone(),
+                    shutdown.clone(),
+                )
+                .await
+                {
+                    Ok(()) => break, // clean shutdown
+                    Err(e) => {
+                        tracing::error!("spotify source failed: {e:#}; restarting in 5s");
+                        tokio::select! {
+                            _ = shutdown.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        }
+                    }
+                }
+            }
+        }
+    });
 
     let listener = tokio::net::TcpListener::bind(&cfg.daemon.bind)
         .await
@@ -95,6 +120,7 @@ async fn main() -> anyhow::Result<()> {
         spotify_device_name: cfg.spotify.device_name.clone(),
         state_path,
         shutdown: shutdown.clone(),
+        persist_lock: parking_lot::Mutex::new(()),
     });
 
     // Ctrl-C / SIGTERM → cancel everything (which also ends the otherwise

@@ -132,6 +132,14 @@ impl Config {
         if self.daemon.buffer_seconds < 10 {
             bail!("daemon.buffer_seconds must be at least 10");
         }
+        if self.daemon.base_delay_ms + 5000 > self.daemon.buffer_seconds * 1000 {
+            bail!(
+                "daemon.base_delay_ms ({}) must leave 5 s of ring headroom \
+                 (at most buffer_seconds*1000 - 5000 = {})",
+                self.daemon.base_delay_ms,
+                self.daemon.buffer_seconds * 1000 - 5000
+            );
+        }
         let (min, max) = self.delay_bounds();
         let mut seen = BTreeMap::new();
         for d in &self.devices {
@@ -153,10 +161,11 @@ impl Config {
     }
 
     /// Valid per-device `delay_ms` range given base delay and ring length:
-    /// total delay (base + device) must stay within `[0, buffer - 5 s]`.
+    /// total delay (base + device) must stay within `[0, buffer - 5 s]`
+    /// (validate() guarantees the base itself fits).
     pub fn delay_bounds(&self) -> (i64, i64) {
         let base = self.daemon.base_delay_ms as i64;
-        let max_total = (self.daemon.buffer_seconds as i64 * 1000 - 5000).max(base);
+        let max_total = self.daemon.buffer_seconds as i64 * 1000 - 5000;
         (-base, max_total - base)
     }
 
@@ -293,6 +302,18 @@ mod tests {
             [[devices]]
             name = "A"
             delay_ms = -4000
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.validate().is_err());
+
+        // Base delay must leave ring headroom, or stream readers could
+        // anchor outside the ring entirely.
+        let cfg: Config = toml::from_str(
+            r#"
+            [daemon]
+            base_delay_ms = 8000
+            buffer_seconds = 10
             "#,
         )
         .unwrap();

@@ -115,8 +115,11 @@ const rows = new Map();          // id → row refs
 const interacting = new Map();   // "id:ctl" → expiry timestamp (echo suppression)
 const debounces = new Map();     // "id:ctl" → timer
 
-function busy(key)   { const t = interacting.get(key); return t === true || (t && Date.now() < t); }
-function hold(key)   { interacting.set(key, true); }
+// Echo suppression is always expiry-based: a hold that is never explicitly
+// released (keyboard input, touch pointercancel, abandoned focus) unlocks by
+// itself, so external updates can't be blocked forever.
+function busy(key)   { const t = interacting.get(key); return t && Date.now() < t; }
+function hold(key, ms = 1500) { interacting.set(key, Date.now() + ms); }
 function release(key){ interacting.set(key, Date.now() + 400); }
 
 async function post(id, what, body) {
@@ -168,21 +171,28 @@ function makeRow(d) {
   const volKey = d.id + ":vol", delKey = d.id + ":delay";
   const sendVol = () => post(d.id, "volume", { v: r.vol.valueAsNumber / 100 });
   r.vol.addEventListener("pointerdown", () => hold(volKey));
-  r.vol.addEventListener("pointerup", () => { release(volKey); sendVol(); });
+  for (const ev of ["pointerup", "pointercancel", "lostpointercapture"])
+    r.vol.addEventListener(ev, () => { release(volKey); sendVol(); });
   r.vol.addEventListener("input", () => {
-    hold(volKey);
+    hold(volKey); // covers keyboard/wheel adjustment too (re-arms per event)
     r.volOut.textContent = r.vol.value + "%";
     debouncedPost(volKey, 120, sendVol);
   });
 
   const sendDelay = (v) => post(d.id, "delay", { ms: Math.round(v) });
   r.delay.addEventListener("pointerdown", () => hold(delKey));
-  r.delay.addEventListener("pointerup", () => { release(delKey); sendDelay(r.delay.valueAsNumber); });
+  for (const ev of ["pointerup", "pointercancel", "lostpointercapture"])
+    r.delay.addEventListener(ev, () => { release(delKey); sendDelay(r.delay.valueAsNumber); });
   r.delay.addEventListener("input", () => {
     hold(delKey);
     r.delayNum.value = r.delay.value;
     debouncedPost(delKey, 120, () => sendDelay(r.delay.valueAsNumber));
   });
+  // The number box holds the lock while focused (re-armed while typing) so
+  // an SSE echo can't wipe a half-typed value.
+  r.delayNum.addEventListener("focus", () => hold(delKey, 30000));
+  r.delayNum.addEventListener("input", () => hold(delKey, 30000));
+  r.delayNum.addEventListener("blur", () => release(delKey));
   r.delayNum.addEventListener("change", () => {
     const v = Math.min(bounds.max, Math.max(bounds.min, r.delayNum.valueAsNumber || 0));
     r.delayNum.value = v; r.delay.value = v;
@@ -232,7 +242,13 @@ async function initialFetch() {
     bounds = { min: h.delay_min_ms, max: h.delay_max_ms };
     $("daemon-hint").textContent = `${h.spotify_device_name} · v${h.version}`;
     applyBounds();
-    (await (await fetch("/api/devices")).json()).forEach(updateRow);
+    const devices = await (await fetch("/api/devices")).json();
+    // Drop rows for devices that no longer exist (daemon config changed).
+    const known = new Set(devices.map((d) => d.id));
+    for (const [id, r] of rows) {
+      if (!known.has(id)) { r.el.remove(); rows.delete(id); }
+    }
+    devices.forEach(updateRow);
     updateNowPlaying(await (await fetch("/api/now-playing")).json());
   } catch (e) { console.warn("initial fetch failed", e); }
 }

@@ -92,6 +92,7 @@ async fn main() -> anyhow::Result<()> {
         spotify_device_name: "spike-sine".into(),
         state_path: std::env::temp_dir().join("castfan-spike-sine-state.toml"),
         shutdown: shutdown.clone(),
+        persist_lock: Mutex::new(()),
     });
     println!("→ serving 440 Hz: http://<this-host>:{port}/stream/sine");
     println!("  local check:   mpv http://127.0.0.1:{port}/stream/sine");
