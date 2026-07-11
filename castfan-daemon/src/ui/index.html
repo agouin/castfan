@@ -59,6 +59,13 @@
   .ctl label { color: var(--muted); font-size: 12.5px; }
   .ctl output { font-variant-numeric: tabular-nums; font-size: 13px; text-align: right; }
   input[type=range] { width: 100%; accent-color: var(--accent); height: 22px; }
+  .slider-wrap { position: relative; width: 100%; display: flex; align-items: center; }
+  /* Ramp target marker: where the volume is heading (thumb = actual). */
+  .mark {
+    position: absolute; top: 3px; bottom: 3px; width: 3px; border-radius: 2px;
+    background: var(--warn); pointer-events: none; transform: translateX(-50%);
+    left: calc(8px + (100% - 16px) * var(--pct, 0.5));
+  }
   input[type=number] {
     width: 100%; background: transparent; color: var(--text); border: 1px solid var(--line);
     border-radius: 8px; padding: 3px 6px; font: inherit; font-size: 13px; text-align: right;
@@ -146,7 +153,10 @@ function makeRow(d) {
     <div class="controls">
       <div class="ctl">
         <label>Volume</label>
-        <input type="range" min="0" max="100" step="1" class="vol">
+        <div class="slider-wrap vol-wrap">
+          <input type="range" min="0" max="100" step="1" class="vol">
+          <div class="mark" hidden></div>
+        </div>
         <output class="vol-out"></output>
       </div>
       <div class="ctl">
@@ -157,10 +167,11 @@ function makeRow(d) {
       <div class="delayhint">earlier ⟵ 0 ⟶ later (ms)</div>
     </div>`;
   const r = {
-    el,
+    el, lastVolume: d.volume,
     name: el.querySelector(".name"), state: el.querySelector(".state"),
     toggle: el.querySelector(".switch input"),
     vol: el.querySelector(".vol"), volOut: el.querySelector(".vol-out"),
+    volWrap: el.querySelector(".vol-wrap"), mark: el.querySelector(".mark"),
     delay: el.querySelector(".delay"), delayNum: el.querySelector(".delay-num"),
   };
   r.delay.min = r.delayNum.min = bounds.min;
@@ -169,7 +180,12 @@ function makeRow(d) {
   r.toggle.addEventListener("change", () => post(d.id, "enabled", { on: r.toggle.checked }));
 
   const volKey = d.id + ":vol", delKey = d.id + ":delay";
-  const sendVol = () => post(d.id, "volume", { v: r.vol.valueAsNumber / 100 });
+  const sendVol = () => {
+    const v = r.vol.valueAsNumber / 100;
+    post(d.id, "volume", { v });
+    // Optimistic target marker until the daemon's SSE event lands.
+    setMark(r, v, r.lastVolume);
+  };
   r.vol.addEventListener("pointerdown", () => hold(volKey));
   for (const ev of ["pointerup", "pointercancel", "lostpointercapture"])
     r.vol.addEventListener(ev, () => { release(volKey); sendVol(); });
@@ -201,6 +217,19 @@ function makeRow(d) {
   return r;
 }
 
+// Target overlay: visible while the daemon ramps the device's actual
+// volume toward the desired one; the thumb itself always shows actual.
+function setMark(r, desired, actual) {
+  const ramping = Math.abs(desired - actual) > 0.025;
+  r.mark.hidden = !ramping;
+  if (ramping) {
+    r.mark.style.setProperty("--pct", desired);
+    r.volWrap.title = `ramping to ${Math.round(desired * 100)}%`;
+  } else {
+    r.volWrap.title = "";
+  }
+}
+
 function updateRow(d) {
   let r = rows.get(d.id);
   if (!r) { r = makeRow(d); rows.set(d.id, r); $("devices").appendChild(r.el); }
@@ -209,6 +238,8 @@ function updateRow(d) {
   r.state.classList.toggle("hijacked", d.state === "hijacked");
   r.el.classList.toggle("off", !d.enabled);
   r.toggle.checked = d.enabled;
+  r.lastVolume = d.volume;
+  setMark(r, d.desired_volume, d.enabled ? d.volume : d.desired_volume);
   if (!busy(d.id + ":vol")) {
     r.vol.value = Math.round(d.volume * 100);
     r.volOut.textContent = r.vol.value + "%";

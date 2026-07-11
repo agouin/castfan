@@ -24,6 +24,11 @@ pub struct DeviceRow {
     delay_dirty: bool,
 }
 
+/// Daemon-side ramp in flight: actual is still traveling toward desired.
+fn ramping(info: &DeviceInfo) -> bool {
+    info.enabled && (info.desired_volume - info.volume).abs() > 0.025
+}
+
 #[derive(Debug, Clone)]
 pub enum RowMsg {
     VolumeInput(f64),
@@ -67,7 +72,15 @@ impl FactoryComponent for DeviceRow {
             #[watch]
             set_title: &self.info.name,
             #[watch]
-            set_subtitle: self.info.state.label(),
+            set_subtitle: &if ramping(&self.info) {
+                format!(
+                    "{} · volume → {:.0}%",
+                    self.info.state.label(),
+                    self.info.desired_volume * 100.0
+                )
+            } else {
+                self.info.state.label().to_string()
+            },
 
             add_suffix = &gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
@@ -88,8 +101,9 @@ impl FactoryComponent for DeviceRow {
                     } @delay_handler,
                 },
 
+                #[name(vol_scale)]
                 gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01) {
-                    set_tooltip_text: Some("Volume"),
+                    set_tooltip_text: Some("Volume (thumb = actual; mark = ramp target)"),
                     set_width_request: 150,
                     #[watch]
                     #[block_signal(vol_handler)]
@@ -113,6 +127,19 @@ impl FactoryComponent for DeviceRow {
         }
     }
 
+    /// Runs after every view update: maintain the ramp-target mark on the
+    /// volume scale (a native GtkScale mark at the desired position).
+    fn post_view() {
+        widgets.vol_scale.clear_marks();
+        if ramping(&self.info) {
+            widgets.vol_scale.add_mark(
+                self.info.desired_volume as f64,
+                gtk::PositionType::Top,
+                None,
+            );
+        }
+    }
+
     fn init_model(init: Self::Init, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
         DeviceRow {
             info: init.info,
@@ -128,7 +155,10 @@ impl FactoryComponent for DeviceRow {
     fn update(&mut self, msg: Self::Input, sender: FactorySender<Self>) {
         match msg {
             RowMsg::VolumeInput(v) => {
+                // Under the finger, thumb and (optimistic) target coincide;
+                // the SSE echo separates them again if the device is slow.
                 self.info.volume = v as f32;
+                self.info.desired_volume = v as f32;
                 self.vol_dirty = true;
                 self.vol_gen = self.vol_gen.wrapping_add(1);
                 let generation = self.vol_gen;
@@ -159,6 +189,7 @@ impl FactoryComponent for DeviceRow {
             RowMsg::Remote(d) => {
                 if !self.vol_dirty {
                     self.info.volume = d.volume;
+                    self.info.desired_volume = d.desired_volume;
                 }
                 if !self.delay_dirty {
                     self.info.delay_ms = d.delay_ms;
