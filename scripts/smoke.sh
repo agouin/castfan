@@ -59,10 +59,11 @@ fi
 
 echo "== REST =="
 DEV_JSON="$(curl -sf "http://127.0.0.1:$PORT/api/devices")"
-check "device list has both ids" python3 -c "
+# Subset check: LAN discovery may legitimately add more devices.
+check "device list has both configured ids" python3 -c "
 import json,sys
 ids = {d['id'] for d in json.loads('''$DEV_JSON''')}
-assert ids == {'fake-one','fake-two'}, ids
+assert {'fake-one','fake-two'} <= ids, ids
 "
 
 curl -sf -X POST -H 'content-type: application/json' -d '{"v":0.75}' \

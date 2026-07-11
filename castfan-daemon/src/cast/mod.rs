@@ -48,10 +48,16 @@ pub async fn run(
     shutdown: CancellationToken,
 ) {
     let opts = Arc::new(opts);
+    // Subscribe before the initial sweep so devices discovered in between
+    // are not missed.
+    let mut rx = bus.subscribe();
     let mut handles = vec![tokio::spawn(discovery_task(registry.clone(), shutdown.clone()))];
-    for device in registry.all().iter().cloned() {
-        if device.kind != castfan_types::DeviceKind::Cast {
-            continue; // local outputs are driven by crate::local
+    let mut supervised = std::collections::HashSet::new();
+
+    let mut spawn_for = |device: Arc<Device>, handles: &mut Vec<tokio::task::JoinHandle<()>>| {
+        if device.kind != castfan_types::DeviceKind::Cast || !supervised.insert(device.id.clone())
+        {
+            return;
         }
         handles.push(tokio::spawn(supervise(
             registry.clone(),
@@ -66,6 +72,31 @@ pub async fn run(
             bus.clone(),
             shutdown.clone(),
         )));
+    };
+
+    for device in registry.all() {
+        spawn_for(device, &mut handles);
+    }
+    // Devices keep appearing at runtime (mDNS/SSDP discovery adds them to
+    // the registry, which publishes DeviceChanged): supervise them live.
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            ev = rx.recv() => match ev {
+                Ok(ApiEvent::DeviceChanged { device: d }) => {
+                    if let Some(device) = registry.get(&d.id) {
+                        spawn_for(device, &mut handles);
+                    }
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => {
+                    for device in registry.all() {
+                        spawn_for(device, &mut handles);
+                    }
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
     }
     for h in handles {
         let _ = h.await;
@@ -111,12 +142,15 @@ async fn discovery_task(registry: Arc<Registry>, shutdown: CancellationToken) {
                 ev = rx.recv_async() => match ev {
                     Ok(ServiceEvent::ServiceResolved(info)) => {
                         let Some(name) = info.get_property_val_str("fn") else { continue };
+                        // Unknown friendly name → add it to the registry as
+                        // a disabled entry the user can enable from any UI.
+                        registry.add_discovered(name, castfan_types::DeviceKind::Cast);
                         for device in registry.all() {
                             if device.kind == castfan_types::DeviceKind::Cast && device.name == name {
                                 if let Some(ip) = info.get_addresses_v4().into_iter().next() {
                                     let addr = SocketAddr::new(IpAddr::V4(ip), info.get_port());
                                     if device.addr() != Some(addr) {
-                                        tracing::info!(device = %device.id, %addr, "cast device discovered");
+                                        tracing::info!(device = %device.id, %addr, "cast device resolved");
                                     }
                                     registry.set_addr(&device.id, Some(addr));
                                 }

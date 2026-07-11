@@ -10,7 +10,7 @@ use castfan_daemon::config::{Config, RuntimeState};
 use castfan_daemon::events::new_bus;
 use castfan_daemon::registry::Registry;
 use castfan_daemon::ring::{self, RingBuffer, SAMPLE_RATE};
-use castfan_daemon::{cast, local, source};
+use castfan_daemon::{cast, dlna, local, source};
 use castfan_types::NowPlaying;
 use clap::Parser;
 use parking_lot::Mutex;
@@ -112,6 +112,18 @@ async fn main() -> anyhow::Result<()> {
         shutdown.clone(),
     ));
 
+    let dlna_task = tokio::spawn(dlna::run(
+        registry.clone(),
+        bus.clone(),
+        dlna::DlnaOptions {
+            advertise_host: cfg.daemon.advertise_host.clone(),
+            http_port: local_addr.port(),
+            stream_title: cfg.spotify.device_name.clone(),
+            now_playing: now_playing.clone(),
+        },
+        shutdown.clone(),
+    ));
+
     // Local ("this computer") outputs: one supervisor per configured device.
     let mut local_tasks = Vec::new();
     for device in registry.all().iter().cloned() {
@@ -163,6 +175,7 @@ async fn main() -> anyhow::Result<()> {
     // Bounded wind-down for the subsystems (cast sessions stop their apps).
     let _ = tokio::time::timeout(Duration::from_secs(8), async {
         let _ = cast_task.await;
+        let _ = dlna_task.await;
         for t in local_tasks {
             let _ = t.await;
         }

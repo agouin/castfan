@@ -5,12 +5,14 @@ volume and delay knob** so multi-room playback can be trimmed into sync by ear.
 
 castfan is a Linux daemon that shows up in the Spotify device picker (via
 embedded [librespot]), captures the raw PCM into a ring buffer, and serves one
-endless WAV-over-HTTP stream per Cast device. Each device is told to play its
-own stream URL; per-device **delay** is just a different read offset into the
-shared ring, per-device **volume** is the native Cast receiver volume. The
-machine running the daemon can join in too (`type = "local"` device → its
-PipeWire/ALSA output, same knobs). Control it from the built-in web UI, the
-GTK4 desktop app, or `curl`.
+endless WAV-over-HTTP stream per output device. Each device is told to play
+its own stream URL; per-device **delay** is just a different read offset into
+the shared ring, per-device **volume** is the device's native volume. Outputs:
+**Google Cast** devices, **DLNA/UPnP renderers** (AV receivers like Yamaha
+MusicCast, smart TVs), and the daemon machine's own audio (`type = "local"`).
+Devices on the LAN are **auto-discovered** (mDNS + SSDP, ~10 s cadence) and
+appear in the UIs as disabled until you flip them on — no config required.
+Control it from the built-in web UI, the GTK4 desktop app, or `curl`.
 
 ```
 Spotify app ──Connect──▶ castfan daemon ──HTTP WAV──▶ Chromecast / Cast speakers / TVs

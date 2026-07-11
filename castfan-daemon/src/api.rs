@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -112,22 +112,65 @@ async fn index() -> Html<&'static str> {
 async fn stream_wav_handler(
     State(st): State<Arc<AppState>>,
     Path(device_id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    // DLNA renderers get a `.wav`-suffixed URL (some refuse extensionless
+    // paths, and query strings trip Yamaha's TrackURI parser). They also
+    // want different response framing than Cast devices.
+    let dlna = device_id.ends_with(".wav");
+    let device_id = device_id.strip_suffix(".wav").unwrap_or(&device_id);
     let device = st
         .registry
-        .get(&device_id)
+        .get(device_id)
         .ok_or(ApiError(StatusCode::NOT_FOUND, "unknown device".into()))?;
-    tracing::info!(device = %device.id, "stream client connected");
+
+    let mut res = Response::builder()
+        .header(header::CONTENT_TYPE, "audio/wav")
+        .header(header::CACHE_CONTROL, "no-store, no-transform");
+
+    if dlna {
+        // Most-compatible DLNA mode (à la swyh-rs): identity framing with a
+        // near-u32-max Content-Length instead of chunked; DLNA streaming
+        // headers; honor contentFeatures requests; 206 for a `bytes=0-`
+        // probe (Linn/Yamaha probing) and 200 for anything else.
+        const DLNA_LEN: u64 = u32::MAX as u64 - 1;
+        res = res
+            .header(header::CONTENT_LENGTH, DLNA_LEN)
+            .header("TransferMode.dlna.org", "Streaming");
+        if headers.contains_key("getcontentFeatures.dlna.org") {
+            res = res.header(
+                "contentFeatures.dlna.org",
+                "DLNA.ORG_PN=WAV;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=03700000000000000000000000000000",
+            );
+        }
+        let full_range = headers
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|r| r.trim() == "bytes=0-");
+        if full_range {
+            res = res.status(StatusCode::PARTIAL_CONTENT).header(
+                header::CONTENT_RANGE,
+                format!("bytes 0-{}/{}", DLNA_LEN - 1, DLNA_LEN),
+            );
+        }
+        if method == Method::HEAD {
+            // Probe: same headers, no body (renderers HEAD before GET).
+            return Ok(res.body(Body::empty()).expect("static response parts"));
+        }
+    } else {
+        res = res.header(header::ACCEPT_RANGES, "none");
+        if method == Method::HEAD {
+            return Ok(res.body(Body::empty()).expect("static response parts"));
+        }
+    }
+
+    tracing::info!(device = %device.id, dlna, "stream client connected");
     let body = Body::from_stream(
         wav_stream(st.ring.clone(), device, st.registry.base_delay_ms)
             .take_until(st.shutdown.clone().cancelled_owned()),
     );
-    Ok(Response::builder()
-        .header(header::CONTENT_TYPE, "audio/wav")
-        .header(header::CACHE_CONTROL, "no-store, no-transform")
-        .header(header::ACCEPT_RANGES, "none")
-        .body(body)
-        .expect("static response parts"))
+    Ok(res.body(body).expect("static response parts"))
 }
 
 async fn list_devices(State(st): State<Arc<AppState>>) -> Json<Vec<DeviceInfo>> {

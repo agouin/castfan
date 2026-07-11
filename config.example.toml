@@ -38,11 +38,20 @@ bitrate = 320
 # Default: $XDG_CACHE_HOME/castfan (usually ~/.cache/castfan).
 #cache_dir = "/var/lib/castfan/cache"
 
+# Devices found on the LAN (Google Cast via mDNS, DLNA/UPnP renderers like
+# AV receivers via SSDP) appear in the UIs automatically as DISABLED —
+# config blocks are only needed to enable a device at startup, set defaults,
+# or mark castfan authoritative for its volume. Enabling a discovered device
+# from a UI persists, so it reconnects automatically from then on.
+#
 # One block per output device.
 # type = "cast" (default): a Google Cast device; `name` must exactly match
 #   its friendly name from the Google Home app (mDNS `fn` property).
 # type = "local": this machine's own audio output (PipeWire/ALSA default
 #   sink) — same volume/delay knobs as any other device.
+# type = "dlna": a DLNA/UPnP-AV MediaRenderer (Yamaha/Denon receivers,
+#   smart TVs); `name` must match its UPnP friendly name (shown in the UIs
+#   once discovered). Streaming to a Yamaha in network standby powers it on.
 [[devices]]
 name = "Kitchen speaker"
 enabled = true

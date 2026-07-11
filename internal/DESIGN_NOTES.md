@@ -84,7 +84,26 @@ axum 0.8.9, relm4 0.11.0). Complements `PLAN_MASTER.md`.
     compiled; librespot picks the first compiled backend with no runtime
     fallback, so `source/spotify.rs` falls back to libmdns explicitly when
     the default (avahi) fails to launch.
-15. **Multi-master volume** (`cast/mod.rs::volume_controller`): volume is
+15. **Auto-discovery + DLNA** (July 11): the registry is dynamic —
+    mDNS (Cast) and SSDP (DLNA MediaRenderer, 10 s cadence) add unknown
+    devices as disabled, non-authoritative entries; cast::run/dlna::run
+    watch the bus and spawn supervisors live; enabling persists via the
+    state file so rediscovered devices auto-connect. Spotify Connect
+    itself cannot fan out (one active device per account) — DLNA is how
+    non-Cast receivers (Yamaha MusicCast etc.) join, pulling the same WAV
+    stream. DLNA specifics (verified against RX-V6A hardware + field
+    research): control URLs resolved against LOCATION host:port (never
+    URLBase — Yamaha advertises a wrong port there), stream URLs use a
+    plain `.wav` path with NO query string (Yamaha TrackURI bug — the api
+    handler strips the suffix), DLNA responses use identity framing with
+    Content-Length u32::MAX-1 + HEAD/Range-probe handling (chunked stays
+    for Cast), GENA eventing is broken on Yamaha so sessions poll
+    GetTransportInfo every 2 s (also mirroring GetVolume), volume range
+    read from the RenderingControl SCPD, DLNA volume is synchronous (no
+    ramp needed), pause-mute via SetMute. Yamaha auto-powers-on and
+    switches input when we stream to it ("Network Standby: Auto" + "DMC
+    Control: Enable" required, both defaults).
+16. **Multi-master volume** (`cast/mod.rs::volume_controller`): volume is
     split into DESIRED (user/config intent, persisted, `desired_volume` in
     the API) and ACTUAL (device-reported, the `volume` UIs display). Slow
     chains (HDMI-ARC TV → AV receiver, e.g. the Family Room Philips →

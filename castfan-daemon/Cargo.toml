@@ -19,6 +19,8 @@ librespot-metadata = { workspace = true }
 rust_cast = { workspace = true }
 mdns-sd = { workspace = true }
 cpal = { workspace = true }
+roxmltree = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

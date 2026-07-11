@@ -1,14 +1,15 @@
-//! Runtime device registry: the single shared view of every configured Cast
-//! device. Stream readers poll delay atomically; cast session tasks watch
-//! the event bus for changes; the REST API mutates through here so every
-//! change is published exactly once.
+//! Runtime device registry: the single shared view of every output device —
+//! configured ones from birth, discovered ones (mDNS/SSDP) added live as
+//! disabled entries the user can enable. Stream readers poll delay
+//! atomically; session tasks watch the event bus for changes; the REST API
+//! mutates through here so every change is published exactly once.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use castfan_types::{ApiEvent, DeviceInfo, DeviceKind, DeviceState};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use crate::config::{Config, RuntimeState};
 use crate::events::Bus;
@@ -104,7 +105,10 @@ impl Device {
 }
 
 pub struct Registry {
-    devices: Vec<Arc<Device>>,
+    devices: RwLock<Vec<Arc<Device>>>,
+    /// Persisted runtime overrides, kept so devices discovered later can
+    /// pick up their saved enabled/delay values.
+    overrides: RuntimeState,
     pub base_delay_ms: u64,
     /// Valid per-device delay range (from config bounds).
     pub delay_bounds: (i64, i64),
@@ -172,29 +176,85 @@ impl Registry {
             })
             .collect();
         Registry {
-            devices,
+            devices: RwLock::new(devices),
+            overrides: state.clone(),
             base_delay_ms: cfg.daemon.base_delay_ms,
             delay_bounds: cfg.delay_bounds(),
             bus,
         }
     }
 
-    pub fn all(&self) -> &[Arc<Device>] {
-        &self.devices
+    /// Add a device found on the network but absent from the config. It
+    /// appears in UIs as DISABLED (non-authoritative volume, delay 0)
+    /// unless persisted overrides say otherwise — enabling it once means it
+    /// auto-connects whenever it is rediscovered. Returns `None` if the id
+    /// already exists (config-listed or discovered earlier, any kind).
+    pub fn add_discovered(&self, name: &str, kind: DeviceKind) -> Option<Arc<Device>> {
+        let id = castfan_types::device_id_from_name(name);
+        if id.is_empty() {
+            return None;
+        }
+        let mut devices = self.devices.write();
+        if let Some(existing) = devices.iter().find(|d| d.id == id) {
+            if existing.kind != kind {
+                tracing::debug!(
+                    %id, ?kind, existing = ?existing.kind,
+                    "discovered device collides with an existing id; keeping the existing one"
+                );
+            }
+            return None;
+        }
+        let ov = self.overrides.devices.get(&id);
+        let enabled = ov.and_then(|o| o.enabled).unwrap_or(false);
+        let (min, max) = self.delay_bounds;
+        let delay_ms = ov.and_then(|o| o.delay_ms).unwrap_or(0).clamp(min, max);
+        let device = Arc::new(Device {
+            id,
+            name: name.to_string(),
+            kind,
+            metadata: false,
+            enabled: AtomicBool::new(enabled),
+            volume_bits: AtomicU64::new(0.5f32.to_bits() as u64),
+            desired_volume_bits: AtomicU64::new(0.5f32.to_bits() as u64),
+            authoritative_volume: false,
+            delay_ms: AtomicI64::new(delay_ms),
+            state: Mutex::new(if enabled {
+                DeviceState::Discovering
+            } else {
+                DeviceState::Disabled
+            }),
+            addr: Mutex::new(None),
+            nonce: AtomicU64::new(0),
+            ramp_target_enc: AtomicU64::new(0),
+            observe_pending_at_target: AtomicBool::new(false),
+        });
+        devices.push(device.clone());
+        drop(devices);
+        tracing::info!(device = %device.id, ?kind, enabled, "discovered new device");
+        self.publish(&device);
+        Some(device)
+    }
+
+    pub fn all(&self) -> Vec<Arc<Device>> {
+        self.devices.read().clone()
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Device>> {
-        self.devices.iter().find(|d| d.id == id).cloned()
+        self.devices.read().iter().find(|d| d.id == id).cloned()
     }
 
     pub fn snapshot(&self) -> Vec<DeviceInfo> {
-        self.devices.iter().map(|d| d.info()).collect()
+        self.devices.read().iter().map(|d| d.info()).collect()
     }
 
-    /// Current runtime values as a persistable override set.
+    /// Current runtime values as a persistable override set. Seeded from
+    /// the startup overrides so saved settings of discovered devices that
+    /// are NOT currently present (powered off, not yet re-scanned) survive
+    /// rewrites — without this, any slider move would erase e.g. the
+    /// persisted enabled=true of an absent renderer.
     pub fn runtime_state(&self) -> RuntimeState {
-        let mut st = RuntimeState::default();
-        for d in &self.devices {
+        let mut st = self.overrides.clone();
+        for d in self.all() {
             st.devices.insert(
                 d.id.clone(),
                 crate::config::DeviceOverride {

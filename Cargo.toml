@@ -37,6 +37,9 @@ mdns-sd = "0.20"
 # local audio output ("this computer" device)
 cpal = "0.18"
 
+# dlna renderer outputs (SSDP + SOAP)
+roxmltree = "0.21"
+
 # config + serde
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

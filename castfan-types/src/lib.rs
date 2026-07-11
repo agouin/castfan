@@ -47,6 +47,8 @@ pub enum DeviceKind {
     Cast,
     /// This machine's own audio output.
     Local,
+    /// A DLNA/UPnP-AV MediaRenderer (AV receivers, smart TVs, …).
+    Dlna,
 }
 
 /// One output device as exposed by `GET /api/devices` and SSE `device_changed`.
