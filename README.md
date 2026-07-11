@@ -136,5 +136,10 @@ the file's header comment.
   seconds**: by design — the Cast protocol connection only wakes on inbound
   traffic (~5 s heartbeat); castfan applies API volume via short side
   connections instead.
+- **Volume on HDMI-ARC / AV-receiver chains ramps slowly**: also by design —
+  those devices step toward a requested volume over seconds, so castfan
+  keeps re-requesting until the reported volume reaches the target
+  (`desired_volume` in the API), then lets go: changes made on the TV
+  remote or receiver afterwards are accepted and simply move the sliders.
 - **“Taken over by another app”**: someone cast something else to that
   device; toggle it off/on (or POST `enabled`) to reclaim it.

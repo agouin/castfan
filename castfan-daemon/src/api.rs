@@ -284,7 +284,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(body_json(res).await["volume"], 0.75);
+        let body = body_json(res).await;
+        // Cast device: the POST sets the INTENT; the displayed volume
+        // follows once the device reports progress (volume controller).
+        assert_eq!(body["desired_volume"], 0.75);
+        assert_eq!(body["volume"], 0.5);
 
         let res = app
             .clone()

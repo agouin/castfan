@@ -66,10 +66,10 @@ assert ids == {'fake-one','fake-two'}, ids
 
 curl -sf -X POST -H 'content-type: application/json' -d '{"v":0.75}' \
   "http://127.0.0.1:$PORT/api/devices/fake-one/volume" >/dev/null
-check "volume change is echoed" python3 -c "
+check "volume intent is echoed" python3 -c "
 import json,urllib.request
 devs = json.load(urllib.request.urlopen('http://127.0.0.1:$PORT/api/devices'))
-v = next(d['volume'] for d in devs if d['id']=='fake-one')
+v = next(d['desired_volume'] for d in devs if d['id']=='fake-one')
 assert abs(v - 0.75) < 1e-6, v
 "
 

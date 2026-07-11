@@ -71,6 +71,20 @@ axum 0.8.9, relm4 0.11.0). Complements `PLAN_MASTER.md`.
     compiled; librespot picks the first compiled backend with no runtime
     fallback, so `source/spotify.rs` falls back to libmdns explicitly when
     the default (avahi) fails to launch.
+15. **Multi-master volume** (`cast/mod.rs::volume_controller`): volume is
+    split into DESIRED (user/config intent, persisted, `desired_volume` in
+    the API) and ACTUAL (device-reported, the `volume` UIs display). Slow
+    chains (HDMI-ARC TV → AV receiver, e.g. the Family Room Philips →
+    RX-V6A) creep toward a request over seconds and *report intermediate
+    values* — accepting those as intent was the original "config volume
+    doesn't work" bug. The controller ramps: re-request the target every
+    1 s until actual is within 0.02, then disengage entirely; a slider
+    change mid-ramp re-targets immediately; actual regressing >0.03 from
+    its best point means another master (TV remote) is fighting → cancel
+    and ADOPT their value as the new intent (CAS so a racing slider wins);
+    idle drift is adopted the same way, so reconnects re-assert the current
+    shared truth, not a stale target. 60 s ramp timeout. Local devices skip
+    all this (volume applies instantly in the audio callback).
 
 ## Module contracts
 

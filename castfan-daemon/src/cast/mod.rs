@@ -57,7 +57,12 @@ pub async fn run(
             opts.clone(),
             shutdown.clone(),
         )));
-        handles.push(tokio::spawn(volume_applier(device, bus.clone(), shutdown.clone())));
+        handles.push(tokio::spawn(volume_controller(
+            registry.clone(),
+            device,
+            bus.clone(),
+            shutdown.clone(),
+        )));
     }
     for h in handles {
         let _ = h.await;
@@ -336,76 +341,184 @@ async fn run_session_watched(
     }
 }
 
-/// Latency-sensitive volume path: the persistent session thread only wakes
-/// on inbound traffic (≤ ~5 s), so API volume changes are applied through a
-/// short-lived dedicated connection instead. Latest value wins.
-async fn volume_applier(device: Arc<Device>, bus: Bus, shutdown: CancellationToken) {
+/// How close "reached" is: HDMI-ARC receivers quantize coarsely.
+const VOL_TOLERANCE: f32 = 0.02;
+/// Actual moving away from target by more than this (beyond its best point)
+/// means another master (TV remote, receiver knob) is fighting us — yield.
+const VOL_REGRESS_EPS: f32 = 0.03;
+/// Re-request cadence while ramping (each request is a transient connection).
+const VOL_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+/// Trailing debounce after a slider change before the first request.
+const VOL_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Give up on a ramp that never converges (broken device).
+const VOL_RAMP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// One in-flight attempt to drive the device's actual volume to `target`.
+/// Pure state machine — decisions are unit-tested without hardware.
+struct Ramp {
+    target: f32,
+    /// Closest distance to target observed so far.
+    best_dist: f32,
+    started: tokio::time::Instant,
+    next_request: tokio::time::Instant,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RampStep {
+    /// Within tolerance — disengage (external masters own it now).
+    Reached,
+    /// Actual regressed — someone else is adjusting; yield to them.
+    Cancelled,
+    /// Ramp timed out without converging.
+    GaveUp,
+    /// Keep driving (request again when due).
+    Continue,
+}
+
+impl Ramp {
+    fn new(target: f32, actual: f32) -> Self {
+        let now = tokio::time::Instant::now();
+        Ramp {
+            target,
+            best_dist: (actual - target).abs(),
+            started: now,
+            // Trailing debounce so a dragging slider doesn't spray requests.
+            next_request: now + VOL_DEBOUNCE,
+        }
+    }
+
+    fn observe(&mut self, actual: f32) -> RampStep {
+        let dist = (actual - self.target).abs();
+        if dist <= VOL_TOLERANCE {
+            return RampStep::Reached;
+        }
+        if dist > self.best_dist + VOL_REGRESS_EPS {
+            return RampStep::Cancelled;
+        }
+        self.best_dist = self.best_dist.min(dist);
+        if self.started.elapsed() > VOL_RAMP_TIMEOUT {
+            return RampStep::GaveUp;
+        }
+        RampStep::Continue
+    }
+}
+
+/// Multi-master volume controller, one per Cast device.
+///
+/// The user's slider (and the config at startup/reconnect) sets a DESIRED
+/// volume; the device reports its ACTUAL volume. Slow chains (HDMI-ARC TV →
+/// AV receiver) creep toward a request over seconds and need repeated
+/// nudging, so while a ramp is active we re-request the target every
+/// [`VOL_REQUEST_INTERVAL`] until the actual lands within
+/// [`VOL_TOLERANCE`] — then we disengage completely, so volume changed from
+/// the TV remote or receiver knob is *accepted* (it just updates our
+/// sliders) instead of fought. A new slider value mid-ramp re-targets
+/// immediately, and if the actual runs away from our target (someone else
+/// is adjusting) we cancel and yield.
+async fn volume_controller(
+    registry: Arc<Registry>,
+    device: Arc<Device>,
+    bus: Bus,
+    shutdown: CancellationToken,
+) {
     let mut rx = bus.subscribe();
-    let mut last_applied: Option<f32> = None;
-    let mut retry = false;
+    let mut ramp: Option<Ramp> = None;
+    let mut last_desired = device.desired_volume();
+    let mut was_connected = device.state() == DeviceState::Connected;
+
     loop {
-        if retry {
-            // A failed apply re-checks shortly instead of waiting for the
-            // next event (which might never come).
-            retry = false;
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-            }
-        } else {
-            let relevant = tokio::select! {
-                _ = shutdown.cancelled() => return,
-                ev = rx.recv() => match ev {
-                    Ok(ApiEvent::DeviceChanged { device: d }) if d.id == device.id => true,
-                    Ok(_) => false,
-                    Err(RecvError::Lagged(_)) => true,
-                    Err(RecvError::Closed) => return,
-                }
-            };
-            if !relevant {
-                continue;
-            }
-        }
-        if device.state() != DeviceState::Connected {
-            last_applied = None;
-            continue;
-        }
-        if last_applied.is_none() {
-            // Session just connected; it applied the registry volume itself
-            // at LOAD time (it reads the value late, not at spawn).
-            last_applied = Some(device.volume());
-            continue;
-        }
-        let target = device.volume();
-        if let Some(l) = last_applied {
-            if (l - target).abs() <= 0.005 {
-                continue;
-            }
-        }
-        // Debounce a dragging slider, then apply whatever is current.
+        // Wake on: a bus event, the next scheduled request, or shutdown.
+        let deadline = ramp
+            .as_ref()
+            .map(|r| r.next_request)
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(5));
         tokio::select! {
             _ = shutdown.cancelled() => return,
-            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
-        }
-        while rx.try_recv().is_ok() {}
-        let v = device.volume();
-        let Some(addr) = device.addr() else { continue };
-        match apply_volume_detached(addr, v).await {
-            Ok(()) => {
-                tracing::debug!(device = %device.id, volume = v, "volume applied");
-                last_applied = Some(v);
+            _ = tokio::time::sleep_until(deadline) => {}
+            ev = rx.recv() => match ev {
+                Ok(ApiEvent::DeviceChanged { device: d }) if d.id == device.id => {}
+                Ok(_) => continue,
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
             }
-            Err(e) => {
-                tracing::warn!(device = %device.id, "volume apply failed: {e}; will retry");
-                retry = true;
+        }
+
+        let connected = device.state() == DeviceState::Connected;
+        if !connected {
+            ramp = None;
+            was_connected = false;
+            continue;
+        }
+        // (Re)connect: the device may have rebooted with a stale volume —
+        // re-assert the desired one (the session already sent one request;
+        // the ramp keeps pushing if the chain is slow).
+        if !was_connected {
+            was_connected = true;
+            ramp = Some(Ramp::new(device.desired_volume(), device.volume()));
+        }
+        // Slider moved (or API hit): new target, effective immediately —
+        // even mid-ramp in the opposite direction.
+        let desired = device.desired_volume();
+        if desired != last_desired {
+            last_desired = desired;
+            ramp = Some(Ramp::new(desired, device.volume()));
+        }
+
+        let Some(r) = ramp.as_mut() else {
+            // Idle multi-master follow: an external master settled the
+            // volume somewhere else — adopt it as the new intent so a
+            // reconnect restores the current truth, not a stale target.
+            let actual = device.volume();
+            if (desired - actual).abs() > VOL_TOLERANCE
+                && registry.adopt_volume(&device.id, desired, actual)
+            {
+                last_desired = actual;
+            }
+            continue;
+        };
+        match r.observe(device.volume()) {
+            RampStep::Reached => {
+                tracing::debug!(device = %device.id, target = r.target, "volume target reached");
+                ramp = None;
+            }
+            RampStep::Cancelled => {
+                tracing::info!(
+                    device = %device.id,
+                    "volume moving away from target; yielding to external control"
+                );
+                // Adopt whatever the other master is doing as the intent.
+                let actual = device.volume();
+                if registry.adopt_volume(&device.id, r.target, actual) {
+                    last_desired = actual;
+                }
+                ramp = None;
+            }
+            RampStep::GaveUp => {
+                tracing::warn!(device = %device.id, target = r.target, "volume never converged; giving up");
+                ramp = None;
+            }
+            RampStep::Continue => {
+                if tokio::time::Instant::now() >= r.next_request {
+                    r.next_request = tokio::time::Instant::now() + VOL_REQUEST_INTERVAL;
+                    let Some(addr) = device.addr() else { continue };
+                    match apply_volume_detached(addr, r.target).await {
+                        Ok(Some(level)) => registry.observe_volume(&device.id, level),
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(device = %device.id, "volume request failed: {e}")
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 /// Apply on a detached thread with a deadline — a dead device must neither
-/// block the applier nor leave blocking work for runtime shutdown to await.
-async fn apply_volume_detached(addr: SocketAddr, v: f32) -> Result<(), String> {
+/// block the controller nor leave blocking work for runtime shutdown to
+/// await. Returns the volume level the device reports back, our freshest
+/// feedback signal.
+async fn apply_volume_detached(addr: SocketAddr, v: f32) -> Result<Option<f32>, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let _ = tx.send(apply_volume(addr, v).map_err(|e| e.to_string()));
@@ -417,11 +530,11 @@ async fn apply_volume_detached(addr: SocketAddr, v: f32) -> Result<(), String> {
     }
 }
 
-fn apply_volume(addr: SocketAddr, v: f32) -> Result<(), rust_cast::errors::Error> {
+fn apply_volume(addr: SocketAddr, v: f32) -> Result<Option<f32>, rust_cast::errors::Error> {
     let device = CastDevice::connect_without_host_verification(addr.ip().to_string(), addr.port())?;
     device.connection.connect("receiver-0")?;
-    device.receiver.set_volume(v)?;
-    Ok(())
+    let reported = device.receiver.set_volume(v)?;
+    Ok(reported.level)
 }
 
 /// The URL a specific Cast device fetches its stream from.
@@ -471,5 +584,49 @@ mod tests {
     fn local_ip_for_loopback_is_loopback() {
         let ip = local_ip_for("127.0.0.1:9".parse().unwrap()).unwrap();
         assert!(ip.is_loopback());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ramp_converges_and_disengages() {
+        // Slow ARC chain creeping down toward 0.03 from 0.58.
+        let mut r = Ramp::new(0.03, 0.58);
+        for actual in [0.58, 0.4, 0.2, 0.1, 0.06] {
+            assert_eq!(r.observe(actual), RampStep::Continue);
+        }
+        assert_eq!(r.observe(0.04), RampStep::Reached); // within 0.02
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ramp_yields_to_external_master() {
+        // We drive down toward 0.1; someone grabs the TV remote and turns up.
+        let mut r = Ramp::new(0.1, 0.5);
+        assert_eq!(r.observe(0.4), RampStep::Continue);
+        assert_eq!(r.observe(0.3), RampStep::Continue);
+        // Regressed >0.03 beyond the best point (0.3) → yield.
+        assert_eq!(r.observe(0.35), RampStep::Cancelled);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ramp_tolerates_report_noise() {
+        let mut r = Ramp::new(0.1, 0.5);
+        assert_eq!(r.observe(0.3), RampStep::Continue);
+        // Small wobble within the regression epsilon isn't "fighting".
+        assert_eq!(r.observe(0.32), RampStep::Continue);
+        assert_eq!(r.observe(0.2), RampStep::Continue);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ramp_overshoot_within_tolerance_counts_as_reached() {
+        let mut r = Ramp::new(0.30, 0.50);
+        assert_eq!(r.observe(0.36), RampStep::Continue);
+        assert_eq!(r.observe(0.29), RampStep::Reached);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ramp_gives_up_eventually() {
+        let mut r = Ramp::new(0.1, 0.5);
+        assert_eq!(r.observe(0.5), RampStep::Continue);
+        tokio::time::advance(VOL_RAMP_TIMEOUT + Duration::from_secs(1)).await;
+        assert_eq!(r.observe(0.5), RampStep::GaveUp);
     }
 }

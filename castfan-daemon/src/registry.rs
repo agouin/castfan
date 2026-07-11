@@ -18,8 +18,13 @@ pub struct Device {
     pub name: String,
     pub kind: DeviceKind,
     enabled: AtomicBool,
-    /// f32 volume stored as bits (atomics have no f32 on stable).
+    /// Last known ACTUAL volume (device-observed for Cast; what UIs show).
+    /// f32 stored as bits (atomics have no f32 on stable).
     volume_bits: AtomicU64,
+    /// DESIRED volume — user/config intent. For Cast devices the volume
+    /// controller drives the device toward this (slow HDMI-ARC chains take
+    /// many requests); for Local it applies instantly. Persisted.
+    desired_volume_bits: AtomicU64,
     delay_ms: AtomicI64,
     state: Mutex<DeviceState>,
     addr: Mutex<Option<SocketAddr>>,
@@ -33,6 +38,9 @@ impl Device {
     }
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume_bits.load(Ordering::Relaxed) as u32)
+    }
+    pub fn desired_volume(&self) -> f32 {
+        f32::from_bits(self.desired_volume_bits.load(Ordering::Relaxed) as u32)
     }
     pub fn delay_ms(&self) -> i64 {
         self.delay_ms.load(Ordering::Relaxed)
@@ -56,6 +64,7 @@ impl Device {
             enabled: self.enabled(),
             state: self.state(),
             volume: self.volume(),
+            desired_volume: self.desired_volume(),
             delay_ms: self.delay_ms(),
         }
     }
@@ -102,6 +111,7 @@ impl Registry {
                     kind: d.kind,
                     enabled: AtomicBool::new(enabled),
                     volume_bits: AtomicU64::new(volume.to_bits() as u64),
+                    desired_volume_bits: AtomicU64::new(volume.to_bits() as u64),
                     delay_ms: AtomicI64::new(delay_ms),
                     state: Mutex::new(if enabled {
                         DeviceState::Discovering
@@ -140,7 +150,8 @@ impl Registry {
             st.devices.insert(
                 d.id.clone(),
                 crate::config::DeviceOverride {
-                    volume: Some(d.volume()),
+                    // Persist intent, not transient device-reported values.
+                    volume: Some(d.desired_volume()),
                     delay_ms: Some(d.delay_ms()),
                     enabled: Some(d.enabled()),
                 },
@@ -154,14 +165,37 @@ impl Registry {
         let _ = self.bus.send(ApiEvent::DeviceChanged { device: device.info() });
     }
 
+    /// Set the DESIRED volume (user intent). For Local devices this is also
+    /// the actual volume (applied instantly in the audio callback); for Cast
+    /// devices the volume controller ramps the device toward it, and the
+    /// displayed `volume` keeps tracking what the device reports.
     pub fn set_volume(&self, id: &str, v: f32) -> Result<DeviceInfo, RegistryError> {
         if !(0.0..=1.0).contains(&v) || v.is_nan() {
             return Err(RegistryError::InvalidValue("volume must be 0.0–1.0".into()));
         }
         let d = self.get(id).ok_or(RegistryError::UnknownDevice)?;
-        d.volume_bits.store(v.to_bits() as u64, Ordering::Relaxed);
+        d.desired_volume_bits.store(v.to_bits() as u64, Ordering::Relaxed);
+        if d.kind == DeviceKind::Local {
+            d.volume_bits.store(v.to_bits() as u64, Ordering::Relaxed);
+        }
         self.publish(&d);
         Ok(d.info())
+    }
+
+    /// The volume controller adopts an externally-set volume as the new
+    /// intent (so reconnects restore the current shared truth, not a stale
+    /// target). CAS so a racing user slider change always wins; returns
+    /// whether the adoption happened. No publish — nothing displayed moves.
+    pub fn adopt_volume(&self, id: &str, expected_desired: f32, new_desired: f32) -> bool {
+        let Some(d) = self.get(id) else { return false };
+        d.desired_volume_bits
+            .compare_exchange(
+                expected_desired.to_bits() as u64,
+                new_desired.to_bits() as u64,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
     }
 
     /// Volume observed from the device itself (physical buttons, other
@@ -247,6 +281,10 @@ mod tests {
             [[devices]]
             name = "Bedroom"
             enabled = false
+            [[devices]]
+            name = "This computer"
+            type = "local"
+            volume = 0.4
             "#,
         )
         .unwrap()
@@ -285,12 +323,28 @@ mod tests {
         match rx.try_recv().unwrap() {
             ApiEvent::DeviceChanged { device } => {
                 assert_eq!(device.id, "kitchen-speaker");
-                assert_eq!(device.volume, 0.25);
+                // Cast: the DESIRED volume changes; the displayed (actual)
+                // volume only moves when the device reports it.
+                assert_eq!(device.volume, 0.6);
+                assert_eq!(device.desired_volume, 0.25);
             }
             other => panic!("unexpected event {other:?}"),
         }
+        let d = reg.get("kitchen-speaker").unwrap();
+        assert_eq!(d.desired_volume(), 0.25);
+        assert_eq!(d.volume(), 0.6);
+        // Device reports progress → actual follows.
+        reg.observe_volume("kitchen-speaker", 0.25);
+        assert_eq!(d.volume(), 0.25);
+
+        // Local devices apply instantly: desired == actual.
+        reg.set_volume("this-computer", 0.9).unwrap();
+        let l = reg.get("this-computer").unwrap();
+        assert_eq!(l.volume(), 0.9);
+        assert_eq!(l.desired_volume(), 0.9);
 
         // Unchanged state does not spam the bus.
+        while rx.try_recv().is_ok() {} // drain events from the block above
         reg.set_state("kitchen-speaker", DeviceState::Discovering);
         assert!(rx.try_recv().is_err());
 

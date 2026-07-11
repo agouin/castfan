@@ -62,8 +62,13 @@ pub struct DeviceInfo {
     pub ip: Option<String>,
     pub enabled: bool,
     pub state: DeviceState,
-    /// Cast receiver volume, 0.0–1.0.
+    /// ACTUAL volume as last reported by the device, 0.0–1.0. Sliders bind
+    /// here so external masters (TV remote, receiver knob) stay visible.
     pub volume: f32,
+    /// DESIRED volume (user/config intent) the daemon is driving toward.
+    /// Differs from `volume` only while a ramp is in flight.
+    #[serde(default)]
+    pub desired_volume: f32,
     /// Delay relative to the shared base delay, in milliseconds.
     /// Negative values play *earlier* than the group (bounded by base delay).
     pub delay_ms: i64,

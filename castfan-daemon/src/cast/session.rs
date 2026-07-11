@@ -41,7 +41,6 @@ const RECEIVER_0: &str = "receiver-0";
 
 #[derive(Debug)]
 pub enum Cmd {
-    SetVolume(f32),
     Quit,
 }
 
@@ -116,9 +115,9 @@ fn session_inner(
         .media
         .load(app.transport_id.as_str(), app.session_id.as_str(), &media)?;
     touch();
-    // Volume read at apply time (not captured at spawn) so a change made
-    // while we were connecting still lands.
-    device.receiver.set_volume(params.device.volume())?;
+    // First nudge toward the DESIRED volume; the volume controller keeps
+    // ramping if the device's chain (e.g. HDMI-ARC) is slow to follow.
+    device.receiver.set_volume(params.device.desired_volume())?;
     registry.set_state(device_id, DeviceState::Connected);
     tracing::info!(device = %device_id, url = %params.stream_url, "cast session up");
 
@@ -175,18 +174,13 @@ fn session_inner(
         }
 
         // Commands run on THIS thread only (see module docs).
-        loop {
-            match cmds.try_recv() {
-                Ok(Cmd::SetVolume(v)) => {
-                    let _ = device.receiver.set_volume(v);
-                }
-                Ok(Cmd::Quit) | Err(TryRecvError::Disconnected) => {
-                    let _ = device.receiver.stop_app(app.session_id.as_str());
-                    let _ = device.connection.disconnect(app.transport_id.as_str());
-                    return Ok(SessionEnd::Quit);
-                }
-                Err(TryRecvError::Empty) => break,
+        match cmds.try_recv() {
+            Ok(Cmd::Quit) | Err(TryRecvError::Disconnected) => {
+                let _ = device.receiver.stop_app(app.session_id.as_str());
+                let _ = device.connection.disconnect(app.transport_id.as_str());
+                return Ok(SessionEnd::Quit);
             }
+            Err(TryRecvError::Empty) => {}
         }
     }
 }
