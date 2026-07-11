@@ -37,6 +37,13 @@ pub struct Device {
     addr: Mutex<Option<SocketAddr>>,
     /// Cache-buster appended to the stream URL; bumped on every LOAD.
     nonce: AtomicU64,
+    /// Target of the volume controller's active ramp (0 = none;
+    /// else f32 bits + 1). While set, observed volumes AT the target are
+    /// held back until confirmed by a consecutive report — HDMI-ARC chains
+    /// echo a requested value once before reverting to their real level,
+    /// and publishing the echo makes UIs flicker.
+    ramp_target_enc: AtomicU64,
+    observe_pending_at_target: AtomicBool,
 }
 
 impl Device {
@@ -60,6 +67,25 @@ impl Device {
     }
     pub fn bump_nonce(&self) -> u64 {
         self.nonce.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The volume controller marks its active ramp target here so
+    /// [`Registry::observe_volume`] can filter target echoes.
+    pub fn set_ramp_target(&self, target: Option<f32>) {
+        let enc = match target {
+            Some(v) => v.to_bits() as u64 + 1,
+            None => 0,
+        };
+        if self.ramp_target_enc.swap(enc, Ordering::Relaxed) != enc {
+            self.observe_pending_at_target.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn ramp_target(&self) -> Option<f32> {
+        match self.ramp_target_enc.load(Ordering::Relaxed) {
+            0 => None,
+            enc => Some(f32::from_bits((enc - 1) as u32)),
+        }
     }
 
     pub fn info(&self) -> DeviceInfo {
@@ -140,6 +166,8 @@ impl Registry {
                     }),
                     addr: Mutex::new(None),
                     nonce: AtomicU64::new(0),
+                    ramp_target_enc: AtomicU64::new(0),
+                    observe_pending_at_target: AtomicBool::new(false),
                 })
             })
             .collect();
@@ -221,13 +249,27 @@ impl Registry {
 
     /// Volume observed from the device itself (physical buttons, other
     /// remotes). Updates state + publishes, but no API validation error.
+    ///
+    /// While a ramp is active, a report AT the target is only accepted once
+    /// the NEXT report is also at target: slow chains (HDMI-ARC) echo the
+    /// requested value once per request before reverting to their real
+    /// level, and publishing those echoes strobes the UIs. Genuine
+    /// convergence confirms within one extra report.
     pub fn observe_volume(&self, id: &str, v: f32) {
-        if let Some(d) = self.get(id) {
-            let v = v.clamp(0.0, 1.0);
-            if (d.volume() - v).abs() > 0.005 {
-                d.volume_bits.store(v.to_bits() as u64, Ordering::Relaxed);
-                self.publish(&d);
+        let Some(d) = self.get(id) else { return };
+        let v = v.clamp(0.0, 1.0);
+        if let Some(target) = d.ramp_target() {
+            if (v - target).abs() <= 0.02 {
+                if !d.observe_pending_at_target.swap(true, Ordering::Relaxed) {
+                    return; // first at-target report: unconfirmed echo
+                }
+            } else {
+                d.observe_pending_at_target.store(false, Ordering::Relaxed);
             }
+        }
+        if (d.volume() - v).abs() > 0.005 {
+            d.volume_bits.store(v.to_bits() as u64, Ordering::Relaxed);
+            self.publish(&d);
         }
     }
 
@@ -363,6 +405,24 @@ mod tests {
         let l = reg.get("this-computer").unwrap();
         assert_eq!(l.volume(), 0.9);
         assert_eq!(l.desired_volume(), 0.9);
+
+        // ARC echo filter: during a ramp, a report AT the target only
+        // publishes once confirmed by the next consecutive report.
+        let d = reg.get("kitchen-speaker").unwrap();
+        reg.observe_volume("kitchen-speaker", 0.6); // baseline actual
+        d.set_ramp_target(Some(0.2));
+        reg.observe_volume("kitchen-speaker", 0.2); // echo → suppressed
+        assert_eq!(d.volume(), 0.6);
+        reg.observe_volume("kitchen-speaker", 0.5); // real level → published
+        assert_eq!(d.volume(), 0.5);
+        reg.observe_volume("kitchen-speaker", 0.2); // echo again → suppressed
+        assert_eq!(d.volume(), 0.5);
+        reg.observe_volume("kitchen-speaker", 0.21); // consecutive at-target → real
+        assert_eq!(d.volume(), 0.21);
+        // Ramp over: reports pass through unfiltered.
+        d.set_ramp_target(None);
+        reg.observe_volume("kitchen-speaker", 0.8);
+        assert_eq!(d.volume(), 0.8);
 
         // Unchanged state does not spam the bus.
         while rx.try_recv().is_ok() {} // drain events from the block above

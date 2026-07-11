@@ -582,6 +582,7 @@ async fn volume_controller(
         }
         if !connected {
             ramp = None;
+            device.set_ramp_target(None);
             was_connected = false;
             continue;
         }
@@ -597,6 +598,10 @@ async fn volume_controller(
             }
             pending_ramp = false;
         }
+
+        // Publish the active target so observe_volume can filter ARC-style
+        // target echoes (see Registry::observe_volume).
+        device.set_ramp_target(ramp.as_ref().map(|r| r.target));
 
         let Some(r) = ramp.as_mut() else {
             // Idle multi-master follow (non-authoritative only): an
@@ -616,6 +621,7 @@ async fn volume_controller(
             RampStep::Reached => {
                 tracing::info!(device = %device.id, target = r.target, "volume target reached; disengaging");
                 ramp = None;
+                device.set_ramp_target(None);
             }
             RampStep::Cancelled => {
                 tracing::info!(
@@ -629,10 +635,12 @@ async fn volume_controller(
                     last_desired = actual;
                 }
                 ramp = None;
+                device.set_ramp_target(None);
             }
             RampStep::GaveUp => {
                 tracing::warn!(device = %device.id, target = r.target, actual, "volume never converged; giving up");
                 ramp = None;
+                device.set_ramp_target(None);
             }
             step @ (RampStep::Continue | RampStep::Hold) => {
                 let now = tokio::time::Instant::now();
