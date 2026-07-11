@@ -99,6 +99,11 @@ pub struct DeviceConfig {
     /// Milliseconds relative to base delay (may be negative down to -base).
     #[serde(default)]
     pub delay_ms: i64,
+    /// Show live track metadata (title/artist/art) on this device's display.
+    /// Costs a stream re-LOAD per track change: ~1 s dropout and ~1 s of
+    /// sync wobble on THIS device — enable for TVs, leave off for speakers.
+    #[serde(default)]
+    pub metadata: bool,
 }
 
 fn d_bind() -> String {

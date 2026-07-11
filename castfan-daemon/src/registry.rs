@@ -17,6 +17,8 @@ pub struct Device {
     pub id: String,
     pub name: String,
     pub kind: DeviceKind,
+    /// Live track metadata on this device's display (config `metadata`).
+    pub metadata: bool,
     enabled: AtomicBool,
     /// Last known ACTUAL volume (device-observed for Cast; what UIs show).
     /// f32 stored as bits (atomics have no f32 on stable).
@@ -125,6 +127,7 @@ impl Registry {
                     id,
                     name: d.name.clone(),
                     kind: d.kind,
+                    metadata: d.metadata,
                     enabled: AtomicBool::new(enabled),
                     volume_bits: AtomicU64::new(volume.to_bits() as u64),
                     desired_volume_bits: AtomicU64::new(volume.to_bits() as u64),

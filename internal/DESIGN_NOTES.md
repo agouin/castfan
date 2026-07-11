@@ -31,10 +31,23 @@ axum 0.8.9, relm4 0.11.0). Complements `PLAN_MASTER.md`.
    the persistent session thread.
 5. **`connect_without_host_verification` always** — real Cast devices use
    self-signed certs; the verifying `connect()` cannot work.
-6. **No live metadata updates on device displays in v1**: the Default Media
-   Receiver only takes metadata via LOAD, and re-LOADing interrupts audio and
-   resets the delay-priming. v1 LOADs once with generic metadata. Live track
-   metadata on TVs = Phase 5 (custom receiver app or accepting re-LOAD gaps).
+6. **Live display metadata is per-device opt-in** (`metadata = true`): the
+   Default Media Receiver only takes metadata via LOAD, so track changes
+   re-LOAD the stream — ~1 s dropout and ~1 s sync wobble on that device
+   per track (fine for TVs, wrong for speakers; a custom receiver app is
+   the eventual proper fix). The re-LOAD is scheduled `base+trim` after the
+   TrackChanged event so the new display lands when the new track becomes
+   audible; rapid skips coalesce (10 s min interval); sessions track their
+   current media_session_id so the receiver reporting the replaced media as
+   Interrupted is not mistaken for a hijack.
+   **Pause enacts ASAP via mute**: the device buffer holds `base+trim`
+   seconds of already-delivered audio, so on Paused every connected cast
+   device is muted over a transient connection (mute is orthogonal to
+   volume level → no ramp interference) and the local callback gates to
+   zeros; buffers drain silently, timelines stay intact, Playing unmutes.
+   Consequence: the segment between audible position and decode position
+   (≈ the delay) plays out muted and is skipped from the listener's view on
+   resume — the inherent price of instant pause in a delayed pipeline.
 7. **Hijack politeness**: unsolicited RECEIVER_STATUS without our
    `session_id`, or `ConnectionResponse::Close`, means another sender took
    over → state `Hijacked`, stand down (no reconnect) until re-enabled.

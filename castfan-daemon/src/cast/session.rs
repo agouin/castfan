@@ -23,11 +23,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
-use castfan_types::DeviceState;
+use castfan_types::{DeviceState, NowPlaying};
+use parking_lot::Mutex;
 use rust_cast::channels::connection::ConnectionResponse;
 use rust_cast::channels::heartbeat::HeartbeatResponse;
 use rust_cast::channels::media::{
-    IdleReason, Media, MediaResponse, Metadata, MusicTrackMediaMetadata, PlayerState, StreamType,
+    IdleReason, Image, Media, MediaResponse, Metadata, MusicTrackMediaMetadata, PlayerState,
+    StreamType,
 };
 use rust_cast::channels::receiver::{CastDeviceApp, ReceiverResponse};
 use rust_cast::errors::Error as CastError;
@@ -41,6 +43,9 @@ const RECEIVER_0: &str = "receiver-0";
 
 #[derive(Debug)]
 pub enum Cmd {
+    /// Re-LOAD the stream with fresh track metadata (metadata-enabled
+    /// devices only; the display can't be updated any other way).
+    ReloadMetadata,
     Quit,
 }
 
@@ -57,10 +62,45 @@ pub enum SessionEnd {
 pub struct SessionParams {
     pub device: Arc<Device>,
     pub addr: SocketAddr,
-    /// Full stream URL including the cache-busting nonce.
-    pub stream_url: String,
+    /// Stream URL without the cache-busting nonce (appended per LOAD).
+    pub stream_url_base: String,
     /// Shown on device displays (the Spotify device name).
     pub stream_title: String,
+    /// Current track info, read fresh at every LOAD.
+    pub now_playing: Arc<Mutex<NowPlaying>>,
+}
+
+impl SessionParams {
+    fn next_url(&self) -> String {
+        format!("{}?nonce={}", self.stream_url_base, self.device.bump_nonce())
+    }
+
+    /// Metadata-enabled devices show the current track; others just the
+    /// stream title.
+    fn build_media(&self, url: String) -> Media {
+        let meta = if self.device.metadata {
+            let np = self.now_playing.lock().clone();
+            MusicTrackMediaMetadata {
+                title: np.title.or_else(|| Some(self.stream_title.clone())),
+                artist: np.artist,
+                album_name: np.album,
+                images: np.art_url.map(Image::new).into_iter().collect(),
+                ..Default::default()
+            }
+        } else {
+            MusicTrackMediaMetadata {
+                title: Some(self.stream_title.clone()),
+                ..Default::default()
+            }
+        };
+        Media {
+            content_id: url,
+            stream_type: StreamType::Live,
+            content_type: "audio/wav".into(),
+            metadata: Some(Metadata::MusicTrack(meta)),
+            duration: None,
+        }
+    }
 }
 
 /// Blocking; run on a dedicated detached thread. Marks the device
@@ -101,19 +141,15 @@ fn session_inner(
     device.connection.connect(app.transport_id.as_str())?;
     touch();
 
-    let media = Media {
-        content_id: params.stream_url.clone(),
-        stream_type: StreamType::Live,
-        content_type: "audio/wav".into(),
-        metadata: Some(Metadata::MusicTrack(MusicTrackMediaMetadata {
-            title: Some(params.stream_title.clone()),
-            ..Default::default()
-        })),
-        duration: None,
-    };
-    device
+    let url = params.next_url();
+    let media = params.build_media(url.clone());
+    let load_status = device
         .media
         .load(app.transport_id.as_str(), app.session_id.as_str(), &media)?;
+    // Track OUR media session so that metadata re-LOADs (which make the
+    // receiver report the replaced media as Interrupted) are never mistaken
+    // for a hijack.
+    let mut current_media = load_status.entries.first().map(|e| e.media_session_id);
     touch();
     if params.device.authoritative_volume {
         // First nudge toward the DESIRED volume; the volume controller
@@ -128,7 +164,7 @@ fn session_inner(
     }
     touch();
     registry.set_state(device_id, DeviceState::Connected);
-    tracing::info!(device = %device_id, url = %params.stream_url, "cast session up");
+    tracing::info!(device = %device_id, %url, "cast session up");
 
     loop {
         // Blocks until the next inbound message (device PINGs every ~5 s).
@@ -157,6 +193,11 @@ fn session_inner(
             Ok(ChannelMessage::Receiver(_)) => {}
             Ok(ChannelMessage::Media(MediaResponse::Status(status))) => {
                 for entry in &status.entries {
+                    // Stale statuses of media we ourselves replaced via a
+                    // metadata re-LOAD are not hijacks.
+                    if current_media.is_some_and(|m| m != entry.media_session_id) {
+                        continue;
+                    }
                     if entry.player_state == PlayerState::Idle {
                         match entry.idle_reason {
                             Some(IdleReason::Cancelled) | Some(IdleReason::Interrupted) => {
@@ -183,13 +224,88 @@ fn session_inner(
         }
 
         // Commands run on THIS thread only (see module docs).
-        match cmds.try_recv() {
-            Ok(Cmd::Quit) | Err(TryRecvError::Disconnected) => {
-                let _ = device.receiver.stop_app(app.session_id.as_str());
-                let _ = device.connection.disconnect(app.transport_id.as_str());
-                return Ok(SessionEnd::Quit);
+        loop {
+            match cmds.try_recv() {
+                Ok(Cmd::ReloadMetadata) if params.device.metadata => {
+                    let url = params.next_url();
+                    let media = params.build_media(url.clone());
+                    tracing::info!(device = %device_id, %url, "re-LOADing stream with fresh track metadata");
+                    let status = device.media.load(
+                        app.transport_id.as_str(),
+                        app.session_id.as_str(),
+                        &media,
+                    )?;
+                    if let Some(entry) = status.entries.first() {
+                        current_media = Some(entry.media_session_id);
+                    }
+                    touch();
+                }
+                Ok(Cmd::ReloadMetadata) => {} // metadata disabled: ignore
+                Ok(Cmd::Quit) | Err(TryRecvError::Disconnected) => {
+                    let _ = device.receiver.stop_app(app.session_id.as_str());
+                    let _ = device.connection.disconnect(app.transport_id.as_str());
+                    return Ok(SessionEnd::Quit);
+                }
+                Err(TryRecvError::Empty) => break,
             }
-            Err(TryRecvError::Empty) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, RuntimeState};
+    use crate::events::new_bus;
+    use crate::registry::Registry;
+
+    #[test]
+    fn media_metadata_follows_now_playing() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [[devices]]
+            name = "TV"
+            metadata = true
+            [[devices]]
+            name = "Speaker"
+            "#,
+        )
+        .unwrap();
+        let reg = Registry::new(&cfg, &RuntimeState::default(), new_bus());
+        let now_playing = Arc::new(Mutex::new(NowPlaying {
+            state: castfan_types::PlaybackState::Playing,
+            title: Some("Song".into()),
+            artist: Some("Artist".into()),
+            album: Some("Album".into()),
+            art_url: Some("https://art.example/x.jpg".into()),
+        }));
+        let params = |id: &str| SessionParams {
+            device: reg.get(id).unwrap(),
+            addr: "127.0.0.1:8009".parse().unwrap(),
+            stream_url_base: "http://h:1/stream/x".into(),
+            stream_title: "Whole Home".into(),
+            now_playing: now_playing.clone(),
+        };
+
+        let tv = params("tv");
+        let url = tv.next_url();
+        assert!(url.starts_with("http://h:1/stream/x?nonce="));
+        let media = tv.build_media(url);
+        let Some(Metadata::MusicTrack(meta)) = media.metadata else {
+            panic!("expected music metadata")
+        };
+        assert_eq!(meta.title.as_deref(), Some("Song"));
+        assert_eq!(meta.artist.as_deref(), Some("Artist"));
+        assert_eq!(meta.album_name.as_deref(), Some("Album"));
+        assert_eq!(meta.images.len(), 1);
+
+        // Metadata-disabled devices show the stream title only.
+        let sp = params("speaker");
+        let media = sp.build_media(sp.next_url());
+        let Some(Metadata::MusicTrack(meta)) = media.metadata else {
+            panic!("expected music metadata")
+        };
+        assert_eq!(meta.title.as_deref(), Some("Whole Home"));
+        assert!(meta.images.is_empty());
     }
 }

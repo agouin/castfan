@@ -17,10 +17,11 @@
 //! `ErrorKind::Xrun` is recoverable (worker restarts itself) while
 //! `DeviceNotAvailable`/`StreamInvalidated` kill the stream → rebuild.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use castfan_types::DeviceState;
+use castfan_types::{ApiEvent, DeviceState, PlaybackState};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, StreamConfig};
 use tokio_util::sync::CancellationToken;
@@ -115,6 +116,7 @@ fn build_stream(
     ring: Arc<RingBuffer>,
     device: Arc<Device>,
     base_delay_ms: u64,
+    muted: Arc<AtomicBool>,
     err_tx: tokio::sync::mpsc::UnboundedSender<cpal::Error>,
 ) -> Result<cpal::Stream, cpal::Error> {
     let host = cpal::default_host();
@@ -146,10 +148,16 @@ fn build_stream(
     let stream = {
         let ring_i16 = ring.clone();
         let dev_i16 = device.clone();
+        let muted_i16 = muted.clone();
         match output.build_output_stream::<i16, _, _>(
             config,
             move |data: &mut [i16], _| {
                 cursor.fill(&ring_i16, dev_i16.delay_ms(), dev_i16.volume(), data);
+                // Pause-mute: cursor keeps advancing (timeline preserved);
+                // the doomed buffered audio drains silently.
+                if muted_i16.load(Ordering::Relaxed) {
+                    data.fill(0);
+                }
             },
             make_err_cb(err_tx.clone()),
             None,
@@ -165,6 +173,10 @@ fn build_stream(
                         scratch.clear();
                         scratch.resize(data.len(), 0);
                         cursor.fill(&ring, device.delay_ms(), device.volume(), &mut scratch);
+                        if muted.load(Ordering::Relaxed) {
+                            data.fill(0.0);
+                            return;
+                        }
                         for (dst, src) in data.iter_mut().zip(&scratch) {
                             *dst = *src as f32 / 32768.0;
                         }
@@ -190,6 +202,31 @@ pub async fn run(
     bus: Bus,
     shutdown: CancellationToken,
 ) {
+    // Pause-mute flag, flipped by playback-state events, read per buffer
+    // in the audio callback.
+    let muted = Arc::new(AtomicBool::new(false));
+    tokio::spawn({
+        let muted = muted.clone();
+        let bus = bus.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            let mut rx = bus.subscribe();
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    ev = rx.recv() => match ev {
+                        Ok(ApiEvent::NowPlayingChanged { now_playing }) => {
+                            muted.store(now_playing.state == PlaybackState::Paused, Ordering::Relaxed);
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            }
+        }
+    });
+
     let mut rx = bus.subscribe();
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -210,6 +247,7 @@ pub async fn run(
             ring.clone(),
             device.clone(),
             registry.base_delay_ms,
+            muted.clone(),
             err_tx,
         ) {
             Ok(s) => s,

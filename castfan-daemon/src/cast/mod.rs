@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use castfan_types::{ApiEvent, DeviceState};
+use castfan_types::{ApiEvent, DeviceState, NowPlaying, PlaybackState};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
+use parking_lot::Mutex;
 use rust_cast::CastDevice;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +37,8 @@ pub struct CastOptions {
     pub http_port: u16,
     /// Title shown on device displays (the Spotify device name).
     pub stream_title: String,
+    /// Live track info for metadata-enabled devices.
+    pub now_playing: Arc<Mutex<NowPlaying>>,
 }
 
 pub async fn run(
@@ -162,32 +165,77 @@ pub(crate) async fn wait_for_change(
     }
 }
 
-/// While a session runs, forward "stop" intents (device disabled, daemon
-/// shutdown) into its command channel. The session sees the command after
-/// its next inbound message (≤ ~5 s, the device's PING cadence).
-async fn watch_quit(
+/// Coalesce rapid track-skips; at most one metadata re-LOAD per this.
+const METADATA_RELOAD_MIN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// While a session runs: forward "stop" intents (device disabled, daemon
+/// shutdown) into its command channel, and — for metadata-enabled devices —
+/// schedule a stream re-LOAD on track changes, timed `base+trim` later so
+/// the fresh display lands when the new track's audio reaches the device.
+/// The session sees commands after its next inbound message (≤ ~5 s, the
+/// device's PING cadence).
+async fn watch_session(
     device: Arc<Device>,
     bus: Bus,
     shutdown: CancellationToken,
     cmd_tx: std::sync::mpsc::Sender<Cmd>,
+    base_delay_ms: u64,
 ) {
     let mut rx = bus.subscribe();
+    let mut last_track: Option<(Option<String>, Option<String>)> = None;
+    let mut reload_at: Option<tokio::time::Instant> = None;
+    let mut last_reload = tokio::time::Instant::now() - METADATA_RELOAD_MIN_INTERVAL;
     loop {
+        let deadline = reload_at
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1));
         tokio::select! {
             _ = shutdown.cancelled() => {
                 let _ = cmd_tx.send(Cmd::Quit);
                 return;
             }
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+            _ = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_secs(1))) => {
                 if !device.enabled() {
                     let _ = cmd_tx.send(Cmd::Quit);
                     return;
+                }
+                if let Some(at) = reload_at {
+                    let now = tokio::time::Instant::now();
+                    if now >= at {
+                        if now < last_reload + METADATA_RELOAD_MIN_INTERVAL {
+                            reload_at = Some(last_reload + METADATA_RELOAD_MIN_INTERVAL);
+                        } else {
+                            reload_at = None;
+                            last_reload = now;
+                            let _ = cmd_tx.send(Cmd::ReloadMetadata);
+                        }
+                    }
                 }
             }
             ev = rx.recv() => match ev {
                 Ok(ApiEvent::DeviceChanged { device: d }) if d.id == device.id && !d.enabled => {
                     let _ = cmd_tx.send(Cmd::Quit);
                     return;
+                }
+                Ok(ApiEvent::NowPlayingChanged { now_playing }) if device.metadata => {
+                    let track = (now_playing.title.clone(), now_playing.artist.clone());
+                    if track.0.is_some() && last_track.as_ref() != Some(&track) {
+                        let first = last_track.is_none();
+                        last_track = Some(track);
+                        // The initial LOAD already carried the current
+                        // track; only re-LOAD on subsequent changes.
+                        if !first {
+                            let total_ms =
+                                (base_delay_ms as i64 + device.delay_ms()).max(0) as u64;
+                            tracing::info!(
+                                device = %device.id,
+                                in_ms = total_ms,
+                                "track changed; scheduling metadata re-LOAD"
+                            );
+                            reload_at = Some(
+                                tokio::time::Instant::now() + Duration::from_millis(total_ms),
+                            );
+                        }
+                    }
                 }
                 Ok(_) => {}
                 Err(RecvError::Lagged(_)) => {
@@ -231,21 +279,22 @@ async fn supervise(
         };
 
         registry.set_state(&device.id, DeviceState::Connecting);
-        let nonce = device.bump_nonce();
-        let stream_url =
-            stream_url(opts.advertise_host.as_deref(), addr, opts.http_port, &device.id, nonce);
+        let stream_url_base =
+            stream_url_base(opts.advertise_host.as_deref(), addr, opts.http_port, &device.id);
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-        let watcher = tokio::spawn(watch_quit(
+        let watcher = tokio::spawn(watch_session(
             device.clone(),
             bus.clone(),
             shutdown.clone(),
             cmd_tx,
+            registry.base_delay_ms,
         ));
         let params = SessionParams {
             device: device.clone(),
             addr,
-            stream_url,
+            stream_url_base,
             stream_title: opts.stream_title.clone(),
+            now_playing: opts.now_playing.clone(),
         };
         let started = Instant::now();
         let end = run_session_watched(registry.clone(), &device, params, cmd_rx, &shutdown).await;
@@ -459,6 +508,10 @@ async fn volume_controller(
     let mut was_connected = device.state() == DeviceState::Connected;
     // Slider moved while the device was down: ramp as soon as it connects.
     let mut pending_ramp = false;
+    // Pause must go quiet ASAP: the device buffer holds seconds of already-
+    // delivered audio, so we mute instantly and let it drain silently
+    // (timeline and sync stay intact); resume unmutes.
+    let mut playback = PlaybackState::Idle;
 
     loop {
         // Wake on: a bus event, the next scheduled request, or shutdown.
@@ -471,6 +524,35 @@ async fn volume_controller(
             _ = tokio::time::sleep_until(deadline) => {}
             ev = rx.recv() => match ev {
                 Ok(ApiEvent::DeviceChanged { device: d }) if d.id == device.id => {}
+                Ok(ApiEvent::NowPlayingChanged { now_playing }) => {
+                    let state = now_playing.state;
+                    if state != playback {
+                        let mute = match (playback, state) {
+                            (_, PlaybackState::Paused) => Some(true),
+                            (PlaybackState::Paused, PlaybackState::Playing) => Some(false),
+                            _ => None,
+                        };
+                        playback = state;
+                        if let Some(m) = mute {
+                            if device.state() == DeviceState::Connected {
+                                if let Some(addr) = device.addr() {
+                                    let id = device.id.clone();
+                                    tokio::spawn(async move {
+                                        match apply_mute_detached(addr, m).await {
+                                            Ok(()) => tracing::info!(
+                                                device = %id,
+                                                "{}",
+                                                if m { "paused: muted" } else { "resumed: unmuted" }
+                                            ),
+                                            Err(e) => tracing::warn!(device = %id, "mute request failed: {e}"),
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 Ok(_) => continue,
                 Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => return,
@@ -601,13 +683,35 @@ fn apply_volume(addr: SocketAddr, v: f32) -> Result<Option<f32>, rust_cast::erro
     Ok(reported.level)
 }
 
-/// The URL a specific Cast device fetches its stream from.
-fn stream_url(
+/// Instant mute/unmute over a transient connection (pause must not wait for
+/// the ~5 s session-thread wakeup). Mute is orthogonal to the volume level,
+/// so ramps are unaffected.
+async fn apply_mute_detached(addr: SocketAddr, muted: bool) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(apply_mute(addr, muted).map_err(|e| e.to_string()));
+    });
+    match tokio::time::timeout(Duration::from_secs(10), rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("mute thread died".into()),
+        Err(_) => Err("timed out".into()),
+    }
+}
+
+fn apply_mute(addr: SocketAddr, muted: bool) -> Result<(), rust_cast::errors::Error> {
+    let device = CastDevice::connect_without_host_verification(addr.ip().to_string(), addr.port())?;
+    device.connection.connect("receiver-0")?;
+    device.receiver.set_volume(muted)?;
+    Ok(())
+}
+
+/// The URL a specific Cast device fetches its stream from (nonce appended
+/// per LOAD by the session).
+fn stream_url_base(
     advertise_host: Option<&str>,
     device_addr: SocketAddr,
     http_port: u16,
     device_id: &str,
-    nonce: u64,
 ) -> String {
     let host = match advertise_host {
         Some(h) => h.to_string(),
@@ -619,7 +723,7 @@ fn stream_url(
             }
         },
     };
-    format!("http://{host}:{http_port}/stream/{device_id}?nonce={nonce}")
+    format!("http://{host}:{http_port}/stream/{device_id}")
 }
 
 /// Which local address routes to this peer (no packets are sent).
@@ -637,11 +741,11 @@ mod tests {
     fn stream_url_prefers_advertise_host() {
         let addr: SocketAddr = "192.168.1.50:8009".parse().unwrap();
         assert_eq!(
-            stream_url(Some("myhost.lan"), addr, 8977, "kitchen-speaker", 3),
-            "http://myhost.lan:8977/stream/kitchen-speaker?nonce=3"
+            stream_url_base(Some("myhost.lan"), addr, 8977, "kitchen-speaker"),
+            "http://myhost.lan:8977/stream/kitchen-speaker"
         );
-        let auto = stream_url(None, "127.0.0.1:8009".parse().unwrap(), 8977, "x", 1);
-        assert_eq!(auto, "http://127.0.0.1:8977/stream/x?nonce=1");
+        let auto = stream_url_base(None, "127.0.0.1:8009".parse().unwrap(), 8977, "x");
+        assert_eq!(auto, "http://127.0.0.1:8977/stream/x");
     }
 
     #[test]

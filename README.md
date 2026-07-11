@@ -63,6 +63,7 @@ See [`config.example.toml`](config.example.toml) — every field is commented.
 | `devices[].type` | `cast` | `cast` or `local` (this machine's audio output) |
 | `devices[].volume` | absent | Present → castfan owns the volume (asserts it at startup/reconnect); absent → the device is met where it is |
 | `devices[].delay_ms` / `enabled` | `0` / `true` | Startup defaults (runtime changes persist separately) |
+| `devices[].metadata` | `false` | Show live track info/art on this device's display (costs ~1 s re-buffer per track change — for TVs) |
 
 ## HTTP API
 
@@ -90,8 +91,11 @@ tuned by ear. Negative trim is bounded by the base delay.
 
 Two design notes worth knowing (details in `internal/DESIGN_NOTES.md`):
 
-- **Pause keeps casting silence.** The ring clock never stops, so Cast
-  sessions never starve/time out and resume is instant.
+- **Pause keeps casting silence — but goes quiet instantly.** The ring clock
+  never stops (sessions never starve/time out), and on pause every device is
+  muted immediately so the seconds of audio already sitting in device
+  buffers don't keep playing; resume unmutes, with music returning after the
+  usual delay.
 - **Hijack politeness.** If someone casts something else to a device, castfan
   marks it “taken over” and stands down until you re-enable it.
 
