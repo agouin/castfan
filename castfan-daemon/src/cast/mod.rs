@@ -47,6 +47,9 @@ pub async fn run(
     let opts = Arc::new(opts);
     let mut handles = vec![tokio::spawn(discovery_task(registry.clone(), shutdown.clone()))];
     for device in registry.all().iter().cloned() {
+        if device.kind != castfan_types::DeviceKind::Cast {
+            continue; // local outputs are driven by crate::local
+        }
         handles.push(tokio::spawn(supervise(
             registry.clone(),
             device.clone(),
@@ -101,7 +104,7 @@ async fn discovery_task(registry: Arc<Registry>, shutdown: CancellationToken) {
                     Ok(ServiceEvent::ServiceResolved(info)) => {
                         let Some(name) = info.get_property_val_str("fn") else { continue };
                         for device in registry.all() {
-                            if device.name == name {
+                            if device.kind == castfan_types::DeviceKind::Cast && device.name == name {
                                 if let Some(ip) = info.get_addresses_v4().into_iter().next() {
                                     let addr = SocketAddr::new(IpAddr::V4(ip), info.get_port());
                                     if device.addr() != Some(addr) {
@@ -134,8 +137,8 @@ async fn discovery_task(registry: Arc<Registry>, shutdown: CancellationToken) {
 }
 
 /// Wait until something about this device changed (bus event), with a 5 s
-/// poll fallback. Returns false on shutdown.
-async fn wait_for_change(
+/// poll fallback. Returns false on shutdown. (Shared with `crate::local`.)
+pub(crate) async fn wait_for_change(
     rx: &mut tokio::sync::broadcast::Receiver<ApiEvent>,
     id: &str,
     shutdown: &CancellationToken,

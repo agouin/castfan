@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use castfan_types::{ApiEvent, DeviceInfo, DeviceState};
+use castfan_types::{ApiEvent, DeviceInfo, DeviceKind, DeviceState};
 use parking_lot::Mutex;
 
 use crate::config::{Config, RuntimeState};
@@ -16,6 +16,7 @@ use crate::events::Bus;
 pub struct Device {
     pub id: String,
     pub name: String,
+    pub kind: DeviceKind,
     enabled: AtomicBool,
     /// f32 volume stored as bits (atomics have no f32 on stable).
     volume_bits: AtomicU64,
@@ -50,6 +51,7 @@ impl Device {
         DeviceInfo {
             id: self.id.clone(),
             name: self.name.clone(),
+            kind: self.kind,
             ip: self.addr().map(|a| a.ip().to_string()),
             enabled: self.enabled(),
             state: self.state(),
@@ -97,6 +99,7 @@ impl Registry {
                 Arc::new(Device {
                     id,
                     name: d.name.clone(),
+                    kind: d.kind,
                     enabled: AtomicBool::new(enabled),
                     volume_bits: AtomicU64::new(volume.to_bits() as u64),
                     delay_ms: AtomicI64::new(delay_ms),

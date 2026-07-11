@@ -38,12 +38,15 @@ bitrate = 320
 # Default: $XDG_CACHE_HOME/castfan (usually ~/.cache/castfan).
 #cache_dir = "/var/lib/castfan/cache"
 
-# One block per Cast device. `name` must exactly match the device's friendly
-# name as it appears in the Google Home app (mDNS `fn` property).
+# One block per output device.
+# type = "cast" (default): a Google Cast device; `name` must exactly match
+#   its friendly name from the Google Home app (mDNS `fn` property).
+# type = "local": this machine's own audio output (PipeWire/ALSA default
+#   sink) — same volume/delay knobs as any other device.
 [[devices]]
 name = "Kitchen speaker"
 enabled = true
-volume = 0.6      # 0.0–1.0 (Cast receiver volume, no DSP)
+volume = 0.6      # 0.0–1.0 (Cast receiver volume; software gain for local)
 delay_ms = 0      # relative to base_delay_ms; negative = earlier than group
 
 [[devices]]
@@ -51,3 +54,10 @@ name = "Living Room TV"
 enabled = true
 volume = 0.4
 delay_ms = 120
+
+[[devices]]
+name = "This computer"
+type = "local"
+enabled = true
+volume = 0.5
+delay_ms = 0

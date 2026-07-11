@@ -7,6 +7,7 @@ pub mod api;
 pub mod cast;
 pub mod config;
 pub mod events;
+pub mod local;
 pub mod registry;
 pub mod ring;
 pub mod source;

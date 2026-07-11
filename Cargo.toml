@@ -34,6 +34,9 @@ librespot-metadata = { version = "0.8", default-features = false, features = ["n
 rust_cast = "0.21"
 mdns-sd = "0.20"
 
+# local audio output ("this computer" device)
+cpal = "0.18"
+
 # config + serde
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

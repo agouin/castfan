@@ -58,6 +58,19 @@ axum 0.8.9, relm4 0.11.0). Complements `PLAN_MASTER.md`.
     (e.g. `ring`), call
     `rustls::crypto::aws_lc_rs::default_provider().install_default()` once at
     startup. Not needed while librespot uses native-tls.
+13. **Local output devices** (`type = "local"`, `local.rs`): another ring
+    consumer, clocked by the sound card via cpal 0.18 (ALSA host →
+    pipewire-alsa "default" PCM, which resamples 44.1 kHz → sink rate).
+    Same anchor/relative-jump cursor semantics as the WAV streams, plus a
+    250 ms drift re-anchor (sound-card clocks drift seconds/day against the
+    ring clock; also covers suspend). Volume is a software `v²` taper
+    applied in the callback. cpal 0.18 gotchas: unified `Error`/`ErrorKind`
+    (Xrun = recoverable, DeviceNotAvailable = rebuild), streams need an
+    explicit `play()`, `Stream` is Send+Sync.
+14. **Zeroconf backends**: both `with-avahi` and `with-libmdns` are
+    compiled; librespot picks the first compiled backend with no runtime
+    fallback, so `source/spotify.rs` falls back to libmdns explicitly when
+    the default (avahi) fails to launch.
 
 ## Module contracts
 

@@ -38,13 +38,26 @@ impl DeviceState {
     }
 }
 
-/// One Cast device as exposed by `GET /api/devices` and SSE `device_changed`.
+/// What kind of output a device is.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    /// A Google Cast device on the LAN (default).
+    #[default]
+    Cast,
+    /// This machine's own audio output.
+    Local,
+}
+
+/// One output device as exposed by `GET /api/devices` and SSE `device_changed`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct DeviceInfo {
     /// Stable identifier derived from the configured name (URL-safe slug).
     pub id: String,
-    /// Friendly name (matched against the mDNS `fn` property).
+    /// Friendly name (matched against the mDNS `fn` property for Cast).
     pub name: String,
+    #[serde(default)]
+    pub kind: DeviceKind,
     /// Resolved LAN address, if discovered.
     pub ip: Option<String>,
     pub enabled: bool,

@@ -10,7 +10,7 @@ use castfan_daemon::config::{Config, RuntimeState};
 use castfan_daemon::events::new_bus;
 use castfan_daemon::registry::Registry;
 use castfan_daemon::ring::{self, RingBuffer, SAMPLE_RATE};
-use castfan_daemon::{cast, source};
+use castfan_daemon::{cast, local, source};
 use castfan_types::NowPlaying;
 use clap::Parser;
 use parking_lot::Mutex;
@@ -111,6 +111,20 @@ async fn main() -> anyhow::Result<()> {
         shutdown.clone(),
     ));
 
+    // Local ("this computer") outputs: one supervisor per configured device.
+    let mut local_tasks = Vec::new();
+    for device in registry.all().iter().cloned() {
+        if device.kind == castfan_types::DeviceKind::Local {
+            local_tasks.push(tokio::spawn(local::run(
+                registry.clone(),
+                device,
+                ring.clone(),
+                bus.clone(),
+                shutdown.clone(),
+            )));
+        }
+    }
+
     let app_state = Arc::new(AppState {
         registry,
         ring,
@@ -148,6 +162,9 @@ async fn main() -> anyhow::Result<()> {
     // Bounded wind-down for the subsystems (cast sessions stop their apps).
     let _ = tokio::time::timeout(Duration::from_secs(8), async {
         let _ = cast_task.await;
+        for t in local_tasks {
+            let _ = t.await;
+        }
         let _ = spotify_task.await;
         let _ = clock_task.await;
     })

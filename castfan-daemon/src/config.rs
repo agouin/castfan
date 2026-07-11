@@ -81,8 +81,12 @@ impl Default for SpotifyConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceConfig {
-    /// Friendly name, matched against the mDNS `fn` TXT property.
+    /// Friendly name; for Cast devices it is matched against the mDNS `fn`
+    /// TXT property.
     pub name: String,
+    /// `"cast"` (default) or `"local"` (this machine's audio output).
+    #[serde(default, rename = "type")]
+    pub kind: castfan_types::DeviceKind,
     #[serde(default = "d_true")]
     pub enabled: bool,
     /// 0.0–1.0
