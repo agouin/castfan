@@ -25,7 +25,9 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "str
 librespot-core = { version = "0.8", default-features = false, features = ["native-tls"] }
 librespot-playback = { version = "0.8", default-features = false, features = ["native-tls"] }
 librespot-connect = { version = "0.8", default-features = false, features = ["native-tls"] }
-librespot-discovery = { version = "0.8", default-features = false, features = ["with-libmdns", "native-tls"] }
+# with-avahi first (D-Bus; required where avahi-daemon owns port 5353, e.g.
+# Fedora); with-libmdns as compiled-in fallback for avahi-less systems.
+librespot-discovery = { version = "0.8", default-features = false, features = ["with-avahi", "with-libmdns", "native-tls"] }
 librespot-metadata = { version = "0.8", default-features = false, features = ["native-tls"] }
 
 # cast

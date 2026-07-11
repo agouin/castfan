@@ -252,12 +252,28 @@ pub async fn run(
     let cache = Cache::new(Some(&cache_dir), Some(&cache_dir), None, None)
         .context("opening credential cache")?;
 
-    let mut discovery = Discovery::builder(device_id, session_config.client_id.clone())
-        .name(cfg.device_name.clone())
-        .device_type(DeviceType::Speaker)
-        .port(0)
-        .launch()
-        .context("launching Spotify zeroconf discovery")?;
+    // Backend preference is compile-time (avahi > libmdns) with no runtime
+    // fallback in librespot, so fall back to libmdns ourselves: avahi needs
+    // a running avahi-daemon, libmdns needs port 5353 to itself.
+    let build_discovery = || {
+        Discovery::builder(device_id.clone(), session_config.client_id.clone())
+            .name(cfg.device_name.clone())
+            .device_type(DeviceType::Speaker)
+            .port(0)
+    };
+    let mut discovery = match build_discovery().launch() {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!("default zeroconf backend failed ({e}); trying libmdns");
+            build_discovery()
+                .zeroconf_backend(
+                    librespot_discovery::find(Some("libmdns"))
+                        .context("libmdns backend not compiled in")?,
+                )
+                .launch()
+                .context("launching Spotify zeroconf discovery (all backends failed)")?
+        }
+    };
     tracing::info!(name = %cfg.device_name, "visible in the Spotify device picker");
 
     let mixer: Arc<dyn Mixer> = Arc::new(
