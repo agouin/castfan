@@ -1,3 +1,4 @@
 /target
 castfan.state.toml
 *.pcm
+castfan.toml
