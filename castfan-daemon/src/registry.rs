@@ -25,6 +25,11 @@ pub struct Device {
     /// controller drives the device toward this (slow HDMI-ARC chains take
     /// many requests); for Local it applies instantly. Persisted.
     desired_volume_bits: AtomicU64,
+    /// Whether castfan asserts the desired volume at startup/reconnect
+    /// (config had a `volume` key, or the device is local). Without it the
+    /// daemon meets the device at its current volume and only ramps on
+    /// explicit slider input.
+    pub authoritative_volume: bool,
     delay_ms: AtomicI64,
     state: Mutex<DeviceState>,
     addr: Mutex<Option<SocketAddr>>,
@@ -96,10 +101,21 @@ impl Registry {
                 let id = castfan_types::device_id_from_name(&d.name);
                 let ov = state.devices.get(&id);
                 let enabled = ov.and_then(|o| o.enabled).unwrap_or(d.enabled);
-                let volume = ov
-                    .and_then(|o| o.volume)
-                    .unwrap_or(d.volume)
-                    .clamp(0.0, 1.0);
+                // Local outputs are inherently ours to control; Cast devices
+                // are authoritative only when the config names a volume.
+                let authoritative_volume =
+                    d.kind == DeviceKind::Local || d.volume.is_some();
+                // Persisted slider values only matter when authoritative;
+                // otherwise 0.5 is a display placeholder until the device
+                // reports its real volume.
+                let volume = if authoritative_volume {
+                    ov.and_then(|o| o.volume)
+                        .or(d.volume)
+                        .unwrap_or(0.5)
+                        .clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
                 let (min, max) = cfg.delay_bounds();
                 let delay_ms = ov
                     .and_then(|o| o.delay_ms)
@@ -112,6 +128,7 @@ impl Registry {
                     enabled: AtomicBool::new(enabled),
                     volume_bits: AtomicU64::new(volume.to_bits() as u64),
                     desired_volume_bits: AtomicU64::new(volume.to_bits() as u64),
+                    authoritative_volume,
                     delay_ms: AtomicI64::new(delay_ms),
                     state: Mutex::new(if enabled {
                         DeviceState::Discovering
@@ -150,8 +167,9 @@ impl Registry {
             st.devices.insert(
                 d.id.clone(),
                 crate::config::DeviceOverride {
-                    // Persist intent, not transient device-reported values.
-                    volume: Some(d.desired_volume()),
+                    // Persist intent, not transient device-reported values —
+                    // and only where castfan owns the volume at all.
+                    volume: d.authoritative_volume.then(|| d.desired_volume()),
                     delay_ms: Some(d.delay_ms()),
                     enabled: Some(d.enabled()),
                 },

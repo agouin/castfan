@@ -61,7 +61,8 @@ See [`config.example.toml`](config.example.toml) — every field is commented.
 | `spotify.cache_dir` | `~/.cache/castfan` | Spotify credential cache |
 | `devices[].name` | — | Must match the Cast friendly name exactly |
 | `devices[].type` | `cast` | `cast` or `local` (this machine's audio output) |
-| `devices[].volume` / `delay_ms` / `enabled` | `0.5` / `0` / `true` | Startup defaults (runtime changes persist separately) |
+| `devices[].volume` | absent | Present → castfan owns the volume (asserts it at startup/reconnect); absent → the device is met where it is |
+| `devices[].delay_ms` / `enabled` | `0` / `true` | Startup defaults (runtime changes persist separately) |
 
 ## HTTP API
 

@@ -115,9 +115,18 @@ fn session_inner(
         .media
         .load(app.transport_id.as_str(), app.session_id.as_str(), &media)?;
     touch();
-    // First nudge toward the DESIRED volume; the volume controller keeps
-    // ramping if the device's chain (e.g. HDMI-ARC) is slow to follow.
-    device.receiver.set_volume(params.device.desired_volume())?;
+    if params.device.authoritative_volume {
+        // First nudge toward the DESIRED volume; the volume controller
+        // keeps ramping if the device's chain (e.g. HDMI-ARC) is slow.
+        device.receiver.set_volume(params.device.desired_volume())?;
+    }
+    // Learn the device's actual volume right away (meet it where it is).
+    if let Ok(status) = device.receiver.get_status() {
+        if let Some(level) = status.volume.level {
+            registry.observe_volume(device_id, level);
+        }
+    }
+    touch();
     registry.set_state(device_id, DeviceState::Connected);
     tracing::info!(device = %device_id, url = %params.stream_url, "cast session up");
 

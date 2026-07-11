@@ -89,9 +89,13 @@ pub struct DeviceConfig {
     pub kind: castfan_types::DeviceKind,
     #[serde(default = "d_true")]
     pub enabled: bool,
-    /// 0.0–1.0
-    #[serde(default = "d_volume")]
-    pub volume: f32,
+    /// 0.0–1.0. PRESENCE of this key makes castfan authoritative for the
+    /// device's volume: it asserts this value (or the persisted slider
+    /// value) at startup and on every reconnect. Absent → castfan meets
+    /// the device at whatever volume it already has and only ramps when a
+    /// slider moves. `volume = 0` is authoritative zero, not absent.
+    #[serde(default)]
+    pub volume: Option<f32>,
     /// Milliseconds relative to base delay (may be negative down to -base).
     #[serde(default)]
     pub delay_ms: i64,
@@ -114,9 +118,6 @@ fn d_bitrate() -> u16 {
 }
 fn d_true() -> bool {
     true
-}
-fn d_volume() -> f32 {
-    0.5
 }
 
 impl Config {
@@ -154,8 +155,10 @@ impl Config {
             if let Some(prev) = seen.insert(id.clone(), &d.name) {
                 bail!("devices {:?} and {:?} collide on id {:?}", prev, d.name, id);
             }
-            if !(0.0..=1.0).contains(&d.volume) {
-                bail!("device {:?}: volume must be within 0.0–1.0", d.name);
+            if let Some(v) = d.volume {
+                if !(0.0..=1.0).contains(&v) {
+                    bail!("device {:?}: volume must be within 0.0–1.0", d.name);
+                }
             }
             if d.delay_ms < min || d.delay_ms > max {
                 bail!("device {:?}: delay_ms must be within {min}..={max}", d.name);
@@ -264,7 +267,9 @@ mod tests {
         .unwrap();
         cfg.validate().unwrap();
         assert_eq!(cfg.devices.len(), 2);
-        assert_eq!(cfg.devices[1].volume, 0.5);
+        // No volume key → castfan is not authoritative for that device.
+        assert_eq!(cfg.devices[1].volume, None);
+        assert_eq!(cfg.devices[0].volume, Some(0.6));
         assert!(cfg.devices[1].enabled);
         assert_eq!(cfg.delay_bounds(), (-3000, 52_000));
     }

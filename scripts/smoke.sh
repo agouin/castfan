@@ -39,6 +39,7 @@ buffer_seconds = 10
 device_name = "castfan smoke"
 [[devices]]
 name = "Fake One"
+volume = 0.5
 [[devices]]
 name = "Fake Two"
 volume = 0.4

@@ -352,6 +352,13 @@ const VOL_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 const VOL_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Give up on a ramp that never converges (broken device).
 const VOL_RAMP_TIMEOUT: Duration = Duration::from_secs(60);
+/// "Reached" needs the actual to HOLD within tolerance this long — HDMI-ARC
+/// TVs echo a requested volume instantly and then revert to the receiver's
+/// real level; declaring victory on the echo would end the ramp early.
+const VOL_STABLE_FOR: Duration = Duration::from_secs(2);
+/// Consecutive regressing reports needed to conclude another master is
+/// fighting us (a single stray report is just chain noise).
+const VOL_REGRESS_STRIKES: u8 = 2;
 
 /// One in-flight attempt to drive the device's actual volume to `target`.
 /// Pure state machine — decisions are unit-tested without hardware.
@@ -359,20 +366,27 @@ struct Ramp {
     target: f32,
     /// Closest distance to target observed so far.
     best_dist: f32,
+    /// Since when the actual has been continuously within tolerance.
+    stable_since: Option<tokio::time::Instant>,
+    regress_strikes: u8,
     started: tokio::time::Instant,
     next_request: tokio::time::Instant,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum RampStep {
-    /// Within tolerance — disengage (external masters own it now).
+    /// Held within tolerance long enough — disengage (external masters own
+    /// it now).
     Reached,
-    /// Actual regressed — someone else is adjusting; yield to them.
+    /// Actual keeps regressing — someone else is adjusting; yield to them.
     Cancelled,
     /// Ramp timed out without converging.
     GaveUp,
     /// Keep driving (request again when due).
     Continue,
+    /// Stay engaged but don't send a request this cycle (confirming
+    /// stability, or a suspicious regression report).
+    Hold,
 }
 
 impl Ramp {
@@ -381,6 +395,8 @@ impl Ramp {
         Ramp {
             target,
             best_dist: (actual - target).abs(),
+            stable_since: None,
+            regress_strikes: 0,
             started: now,
             // Trailing debounce so a dragging slider doesn't spray requests.
             next_request: now + VOL_DEBOUNCE,
@@ -388,13 +404,29 @@ impl Ramp {
     }
 
     fn observe(&mut self, actual: f32) -> RampStep {
+        let now = tokio::time::Instant::now();
         let dist = (actual - self.target).abs();
+
         if dist <= VOL_TOLERANCE {
-            return RampStep::Reached;
+            self.regress_strikes = 0;
+            let since = *self.stable_since.get_or_insert(now);
+            return if now.duration_since(since) >= VOL_STABLE_FOR {
+                RampStep::Reached
+            } else {
+                RampStep::Hold // at target; confirm it sticks before letting go
+            };
         }
+        self.stable_since = None;
+
         if dist > self.best_dist + VOL_REGRESS_EPS {
-            return RampStep::Cancelled;
+            self.regress_strikes += 1;
+            return if self.regress_strikes >= VOL_REGRESS_STRIKES {
+                RampStep::Cancelled
+            } else {
+                RampStep::Hold // one stray report isn't a fight yet
+            };
         }
+        self.regress_strikes = 0;
         self.best_dist = self.best_dist.min(dist);
         if self.started.elapsed() > VOL_RAMP_TIMEOUT {
             return RampStep::GaveUp;
@@ -449,63 +481,84 @@ async fn volume_controller(
             was_connected = false;
             continue;
         }
-        // (Re)connect: the device may have rebooted with a stale volume —
-        // re-assert the desired one (the session already sent one request;
-        // the ramp keeps pushing if the chain is slow).
+        // (Re)connect with authoritative volume: the device may have
+        // rebooted with a stale volume — re-assert the desired one (the
+        // session already sent one request; the ramp keeps pushing if the
+        // chain is slow). Non-authoritative devices are met where they are.
         if !was_connected {
             was_connected = true;
-            ramp = Some(Ramp::new(device.desired_volume(), device.volume()));
+            if device.authoritative_volume {
+                let (target, from) = (device.desired_volume(), device.volume());
+                tracing::info!(device = %device.id, target, from, "volume ramp started (connect)");
+                ramp = Some(Ramp::new(target, from));
+            }
         }
         // Slider moved (or API hit): new target, effective immediately —
         // even mid-ramp in the opposite direction.
         let desired = device.desired_volume();
         if desired != last_desired {
             last_desired = desired;
-            ramp = Some(Ramp::new(desired, device.volume()));
+            let from = device.volume();
+            tracing::info!(device = %device.id, target = desired, from, "volume ramp started (slider)");
+            ramp = Some(Ramp::new(desired, from));
         }
 
         let Some(r) = ramp.as_mut() else {
-            // Idle multi-master follow: an external master settled the
-            // volume somewhere else — adopt it as the new intent so a
-            // reconnect restores the current truth, not a stale target.
+            // Idle multi-master follow (non-authoritative only): an
+            // external master settled the volume elsewhere — adopt it as
+            // the new intent so nothing ever yanks it back.
             let actual = device.volume();
-            if (desired - actual).abs() > VOL_TOLERANCE
+            if !device.authoritative_volume
+                && (desired - actual).abs() > VOL_TOLERANCE
                 && registry.adopt_volume(&device.id, desired, actual)
             {
                 last_desired = actual;
             }
             continue;
         };
-        match r.observe(device.volume()) {
+        let actual = device.volume();
+        match r.observe(actual) {
             RampStep::Reached => {
-                tracing::debug!(device = %device.id, target = r.target, "volume target reached");
+                tracing::info!(device = %device.id, target = r.target, "volume target reached; disengaging");
                 ramp = None;
             }
             RampStep::Cancelled => {
                 tracing::info!(
-                    device = %device.id,
+                    device = %device.id, target = r.target, actual,
                     "volume moving away from target; yielding to external control"
                 );
-                // Adopt whatever the other master is doing as the intent.
-                let actual = device.volume();
-                if registry.adopt_volume(&device.id, r.target, actual) {
+                // Adopt the other master's value as intent — but never
+                // rewrite an authoritative config target.
+                if !device.authoritative_volume && registry.adopt_volume(&device.id, r.target, actual)
+                {
                     last_desired = actual;
                 }
                 ramp = None;
             }
             RampStep::GaveUp => {
-                tracing::warn!(device = %device.id, target = r.target, "volume never converged; giving up");
+                tracing::warn!(device = %device.id, target = r.target, actual, "volume never converged; giving up");
                 ramp = None;
             }
-            RampStep::Continue => {
-                if tokio::time::Instant::now() >= r.next_request {
-                    r.next_request = tokio::time::Instant::now() + VOL_REQUEST_INTERVAL;
-                    let Some(addr) = device.addr() else { continue };
-                    match apply_volume_detached(addr, r.target).await {
-                        Ok(Some(level)) => registry.observe_volume(&device.id, level),
-                        Ok(None) => {}
-                        Err(e) => {
-                            tracing::warn!(device = %device.id, "volume request failed: {e}")
+            step @ (RampStep::Continue | RampStep::Hold) => {
+                let now = tokio::time::Instant::now();
+                if now >= r.next_request {
+                    r.next_request = now + VOL_REQUEST_INTERVAL;
+                    if step == RampStep::Continue {
+                        let Some(addr) = device.addr() else { continue };
+                        tracing::info!(
+                            device = %device.id, target = r.target, actual,
+                            "volume ramp: requesting"
+                        );
+                        // NOTE: the response echoes the ACCEPTED value, not
+                        // the audible truth (ARC chains lag) — log it, but
+                        // only receiver status reports feed the loop.
+                        match apply_volume_detached(addr, r.target).await {
+                            Ok(level) => {
+                                tracing::debug!(device = %device.id, ?level, "volume request acknowledged")
+                            }
+                            Err(e) => {
+                                tracing::warn!(device = %device.id, "volume request failed: {e}")
+                            }
                         }
                     }
                 }
@@ -587,39 +640,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ramp_converges_and_disengages() {
+    async fn ramp_converges_then_needs_stability_to_disengage() {
         // Slow ARC chain creeping down toward 0.03 from 0.58.
         let mut r = Ramp::new(0.03, 0.58);
         for actual in [0.58, 0.4, 0.2, 0.1, 0.06] {
             assert_eq!(r.observe(actual), RampStep::Continue);
         }
-        assert_eq!(r.observe(0.04), RampStep::Reached); // within 0.02
+        // Within tolerance — but must HOLD there before we let go.
+        assert_eq!(r.observe(0.04), RampStep::Hold);
+        tokio::time::advance(VOL_STABLE_FOR + Duration::from_millis(100)).await;
+        assert_eq!(r.observe(0.04), RampStep::Reached);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ramp_yields_to_external_master() {
+    async fn ramp_echo_then_revert_does_not_end_it() {
+        // ARC TVs echo the requested value instantly, then revert to the
+        // receiver's real level. The echo must not count as done.
+        let mut r = Ramp::new(0.2, 0.58);
+        assert_eq!(r.observe(0.2), RampStep::Hold); // echo (in tolerance)
+        assert_eq!(r.observe(0.55), RampStep::Continue); // reverted → keep driving
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ramp_yields_after_confirmed_external_pushback() {
         // We drive down toward 0.1; someone grabs the TV remote and turns up.
         let mut r = Ramp::new(0.1, 0.5);
         assert_eq!(r.observe(0.4), RampStep::Continue);
         assert_eq!(r.observe(0.3), RampStep::Continue);
-        // Regressed >0.03 beyond the best point (0.3) → yield.
-        assert_eq!(r.observe(0.35), RampStep::Cancelled);
+        // One regressing report is only suspicion…
+        assert_eq!(r.observe(0.35), RampStep::Hold);
+        // …two in a row is a fight: yield.
+        assert_eq!(r.observe(0.4), RampStep::Cancelled);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ramp_tolerates_report_noise() {
+    async fn ramp_tolerates_isolated_noise() {
         let mut r = Ramp::new(0.1, 0.5);
         assert_eq!(r.observe(0.3), RampStep::Continue);
-        // Small wobble within the regression epsilon isn't "fighting".
-        assert_eq!(r.observe(0.32), RampStep::Continue);
-        assert_eq!(r.observe(0.2), RampStep::Continue);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn ramp_overshoot_within_tolerance_counts_as_reached() {
-        let mut r = Ramp::new(0.30, 0.50);
-        assert_eq!(r.observe(0.36), RampStep::Continue);
-        assert_eq!(r.observe(0.29), RampStep::Reached);
+        assert_eq!(r.observe(0.35), RampStep::Hold); // stray report
+        assert_eq!(r.observe(0.2), RampStep::Continue); // strikes reset
     }
 
     #[tokio::test(start_paused = true)]

@@ -46,7 +46,11 @@ bitrate = 320
 [[devices]]
 name = "Kitchen speaker"
 enabled = true
-volume = 0.6      # 0.0–1.0 (Cast receiver volume; software gain for local)
+# volume: 0.0–1.0. PRESENCE of this key makes castfan authoritative: it
+# asserts the value (or the last slider position) at startup and on every
+# reconnect. OMIT it to meet the device at whatever volume it already has
+# (sliders still work either way). `volume = 0` means authoritative zero.
+volume = 0.6
 delay_ms = 0      # relative to base_delay_ms; negative = earlier than group
 
 [[devices]]
