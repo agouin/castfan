@@ -167,7 +167,7 @@ function makeRow(d) {
       <div class="delayhint">earlier ⟵ 0 ⟶ later (ms)</div>
     </div>`;
   const r = {
-    el, lastVolume: d.volume,
+    el, lastVolume: d.volume, lastInfo: d,
     name: el.querySelector(".name"), state: el.querySelector(".state"),
     toggle: el.querySelector(".switch input"),
     vol: el.querySelector(".vol"), volOut: el.querySelector(".vol-out"),
@@ -180,6 +180,11 @@ function makeRow(d) {
   r.toggle.addEventListener("change", () => post(d.id, "enabled", { on: r.toggle.checked }));
 
   const volKey = d.id + ":vol", delKey = d.id + ":delay";
+  // Events arriving during the echo-suppression grace are dropped, so
+  // repaint from the latest known state once the grace expires — without
+  // this the thumb stays wherever the user left it instead of showing the
+  // device's actual volume.
+  const repaintLater = () => setTimeout(() => { if (r.lastInfo) updateRow(r.lastInfo); }, 460);
   const sendVol = () => {
     const v = r.vol.valueAsNumber / 100;
     post(d.id, "volume", { v });
@@ -188,7 +193,7 @@ function makeRow(d) {
   };
   r.vol.addEventListener("pointerdown", () => hold(volKey));
   for (const ev of ["pointerup", "pointercancel", "lostpointercapture"])
-    r.vol.addEventListener(ev, () => { release(volKey); sendVol(); });
+    r.vol.addEventListener(ev, () => { release(volKey); sendVol(); repaintLater(); });
   r.vol.addEventListener("input", () => {
     hold(volKey); // covers keyboard/wheel adjustment too (re-arms per event)
     r.volOut.textContent = r.vol.value + "%";
@@ -198,7 +203,7 @@ function makeRow(d) {
   const sendDelay = (v) => post(d.id, "delay", { ms: Math.round(v) });
   r.delay.addEventListener("pointerdown", () => hold(delKey));
   for (const ev of ["pointerup", "pointercancel", "lostpointercapture"])
-    r.delay.addEventListener(ev, () => { release(delKey); sendDelay(r.delay.valueAsNumber); });
+    r.delay.addEventListener(ev, () => { release(delKey); sendDelay(r.delay.valueAsNumber); repaintLater(); });
   r.delay.addEventListener("input", () => {
     hold(delKey);
     r.delayNum.value = r.delay.value;
@@ -208,11 +213,11 @@ function makeRow(d) {
   // an SSE echo can't wipe a half-typed value.
   r.delayNum.addEventListener("focus", () => hold(delKey, 30000));
   r.delayNum.addEventListener("input", () => hold(delKey, 30000));
-  r.delayNum.addEventListener("blur", () => release(delKey));
+  r.delayNum.addEventListener("blur", () => { release(delKey); repaintLater(); });
   r.delayNum.addEventListener("change", () => {
     const v = Math.min(bounds.max, Math.max(bounds.min, r.delayNum.valueAsNumber || 0));
     r.delayNum.value = v; r.delay.value = v;
-    release(delKey); sendDelay(v);
+    release(delKey); sendDelay(v); repaintLater();
   });
   return r;
 }
@@ -233,6 +238,7 @@ function setMark(r, desired, actual) {
 function updateRow(d) {
   let r = rows.get(d.id);
   if (!r) { r = makeRow(d); rows.set(d.id, r); $("devices").appendChild(r.el); }
+  r.lastInfo = d;
   r.name.textContent = d.name;
   r.state.textContent = stateLabels[d.state] || d.state;
   r.state.classList.toggle("hijacked", d.state === "hijacked");

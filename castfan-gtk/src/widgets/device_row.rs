@@ -22,6 +22,33 @@ pub struct DeviceRow {
     delay_gen: u64,
     vol_dirty: bool,
     delay_dirty: bool,
+    /// Remote state that arrived while a local edit was in flight; applied
+    /// once the dirty window closes (otherwise the last daemon update would
+    /// be lost and the control would show stale local values forever).
+    pending_remote: Option<DeviceInfo>,
+}
+
+impl DeviceRow {
+    fn apply_remote(&mut self, d: DeviceInfo) {
+        if !self.vol_dirty {
+            self.info.volume = d.volume;
+            self.info.desired_volume = d.desired_volume;
+        }
+        if !self.delay_dirty {
+            self.info.delay_ms = d.delay_ms;
+        }
+        self.pending_remote = (self.vol_dirty || self.delay_dirty).then(|| d.clone());
+        self.info.enabled = d.enabled;
+        self.info.state = d.state;
+        self.info.name = d.name;
+        self.info.ip = d.ip;
+    }
+
+    fn drain_pending_remote(&mut self) {
+        if let Some(d) = self.pending_remote.take() {
+            self.apply_remote(d);
+        }
+    }
 }
 
 /// Daemon-side ramp in flight: actual is still traveling toward desired.
@@ -149,6 +176,7 @@ impl FactoryComponent for DeviceRow {
             delay_gen: 0,
             vol_dirty: false,
             delay_dirty: false,
+            pending_remote: None,
         }
     }
 
@@ -186,19 +214,7 @@ impl FactoryComponent for DeviceRow {
                     RowCmd::Posted(client.set_enabled(&id, on).await.map_err(|e| e.to_string()))
                 });
             }
-            RowMsg::Remote(d) => {
-                if !self.vol_dirty {
-                    self.info.volume = d.volume;
-                    self.info.desired_volume = d.desired_volume;
-                }
-                if !self.delay_dirty {
-                    self.info.delay_ms = d.delay_ms;
-                }
-                self.info.enabled = d.enabled;
-                self.info.state = d.state;
-                self.info.name = d.name;
-                self.info.ip = d.ip;
-            }
+            RowMsg::Remote(d) => self.apply_remote(d),
             RowMsg::SetBounds(min, max) => {
                 self.delay_bounds = (min, max);
             }
@@ -212,6 +228,7 @@ impl FactoryComponent for DeviceRow {
                     return; // superseded by a newer drag position
                 }
                 self.vol_dirty = false;
+                self.drain_pending_remote();
                 let client = self.client.clone();
                 let id = self.info.id.clone();
                 sender.oneshot_command(async move {
@@ -223,6 +240,7 @@ impl FactoryComponent for DeviceRow {
                     return;
                 }
                 self.delay_dirty = false;
+                self.drain_pending_remote();
                 let client = self.client.clone();
                 let id = self.info.id.clone();
                 sender.oneshot_command(async move {

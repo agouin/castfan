@@ -457,6 +457,8 @@ async fn volume_controller(
     let mut ramp: Option<Ramp> = None;
     let mut last_desired = device.desired_volume();
     let mut was_connected = device.state() == DeviceState::Connected;
+    // Slider moved while the device was down: ramp as soon as it connects.
+    let mut pending_ramp = false;
 
     loop {
         // Wake on: a bus event, the next scheduled request, or shutdown.
@@ -476,31 +478,40 @@ async fn volume_controller(
         }
 
         let connected = device.state() == DeviceState::Connected;
+        let desired = device.desired_volume();
+
+        // Detect slider/API intent changes even while disconnected — never
+        // silently: the intent is remembered and applied on connect.
+        if desired != last_desired {
+            last_desired = desired;
+            if connected {
+                let from = device.volume();
+                tracing::info!(device = %device.id, target = desired, from, "volume ramp started (slider)");
+                ramp = Some(Ramp::new(desired, from));
+            } else {
+                tracing::info!(
+                    device = %device.id, target = desired, state = ?device.state(),
+                    "volume target changed while device not connected; will ramp on connect"
+                );
+                pending_ramp = true;
+            }
+        }
         if !connected {
             ramp = None;
             was_connected = false;
             continue;
         }
-        // (Re)connect with authoritative volume: the device may have
-        // rebooted with a stale volume — re-assert the desired one (the
-        // session already sent one request; the ramp keeps pushing if the
-        // chain is slow). Non-authoritative devices are met where they are.
+        // (Re)connect: assert volume if castfan is authoritative for this
+        // device OR a slider intent arrived while it was down. Otherwise
+        // the device is met where it is.
         if !was_connected {
             was_connected = true;
-            if device.authoritative_volume {
+            if device.authoritative_volume || pending_ramp {
                 let (target, from) = (device.desired_volume(), device.volume());
                 tracing::info!(device = %device.id, target, from, "volume ramp started (connect)");
                 ramp = Some(Ramp::new(target, from));
             }
-        }
-        // Slider moved (or API hit): new target, effective immediately —
-        // even mid-ramp in the opposite direction.
-        let desired = device.desired_volume();
-        if desired != last_desired {
-            last_desired = desired;
-            let from = device.volume();
-            tracing::info!(device = %device.id, target = desired, from, "volume ramp started (slider)");
-            ramp = Some(Ramp::new(desired, from));
+            pending_ramp = false;
         }
 
         let Some(r) = ramp.as_mut() else {
