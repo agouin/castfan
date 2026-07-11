@@ -44,9 +44,16 @@ struct ReaderState {
 }
 
 impl ReaderState {
-    /// Effective total delay in frames for the current knob position.
+    /// Frames of backlog to PRIME the device with: the intended audible
+    /// delay (base + trim) minus the device's own inherent buffering
+    /// (`latency_ms`) — priming that too would stack the two. Floors at 0:
+    /// a device whose inherent latency exceeds base+trim simply plays as
+    /// close to live as it physically can.
     fn total_frames(&self, device_delay_ms: i64) -> u64 {
-        (self.base_delay_ms as i64 + device_delay_ms).max(0) as u64 * SAMPLE_RATE / 1000
+        (self.base_delay_ms as i64 + device_delay_ms - self.device.latency_ms as i64).max(0)
+            as u64
+            * SAMPLE_RATE
+            / 1000
     }
 }
 
@@ -83,11 +90,14 @@ pub fn wav_stream(
                     // pre-start silence (pos < 0) so calibration holds.
                     st.pos = st.ring.write_frame() as i64 - st.total_frames(delay_ms) as i64;
                     st.last_delay_ms = Some(delay_ms);
+                    st.device.set_stream_epoch(st.pos);
                 }
                 Some(prev) if prev != delay_ms => {
                     // Knob moved: relative jump, keep device buffer intact.
-                    st.pos -= ms_to_frames(delay_ms - prev);
+                    let delta = ms_to_frames(delay_ms - prev);
+                    st.pos -= delta;
                     st.last_delay_ms = Some(delay_ms);
+                    st.device.adjust_stream_epoch(-delta);
                 }
                 _ => {}
             }
@@ -114,11 +124,13 @@ pub fn wav_stream(
                     // `oldest` so this arm can never spin (even if config
                     // ever allowed total delay ≥ ring capacity again).
                     tracing::warn!(device = %st.device.id, "stream reader fell behind; re-anchoring");
+                    let old_pos = st.pos;
                     st.pos = st
                         .ring
                         .write_frame()
                         .saturating_sub(st.total_frames(delay_ms))
                         .max(oldest) as i64;
+                    st.device.adjust_stream_epoch(st.pos - old_pos);
                 }
             }
         }
@@ -214,6 +226,34 @@ mod tests {
         ring.write(&pattern(11025, 100));
         let chunk = s.next().await.unwrap().unwrap();
         assert_eq!(chunk, wav::samples_to_bytes(&pattern(11025, 100)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn latency_compensation_reduces_priming() {
+        // Device with 60 ms inherent latency and 100 ms base: prime only
+        // 40 ms of backlog — its own buffer supplies the remaining 60 ms.
+        let cfg: Config = toml::from_str(
+            r#"
+            [daemon]
+            base_delay_ms = 100
+            [[devices]]
+            name = "Test"
+            latency_ms = 60
+            "#,
+        )
+        .unwrap();
+        let reg = Arc::new(Registry::new(&cfg, &RuntimeState::default(), new_bus()));
+        let ring = Arc::new(RingBuffer::new(SAMPLE_RATE));
+        let device = reg.get("test").unwrap();
+        ring.write(&pattern(0, 8820)); // 200 ms of audio
+
+        let mut s = Box::pin(wav_stream(ring.clone(), device.clone(), 100));
+        s.next().await.unwrap().unwrap(); // header
+        // Anchored only 40 ms (1764 frames) behind head 8820.
+        let chunk = s.next().await.unwrap().unwrap();
+        assert_eq!(chunk, wav::samples_to_bytes(&pattern(8820 - 1764, 1764)));
+        // Epoch recorded for latency measurement.
+        assert_eq!(device.stream_epoch(), Some(8820 - 1764));
     }
 
     #[tokio::test(start_paused = true)]

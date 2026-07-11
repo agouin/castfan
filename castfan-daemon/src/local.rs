@@ -44,18 +44,26 @@ struct Cursor {
     pos: i64,
     last_delay_ms: Option<i64>,
     base_delay_ms: i64,
+    /// Inherent output latency compensation (config `latency_ms`; ~0 for
+    /// PipeWire, but honored for symmetry with cast/dlna).
+    latency_ms: i64,
 }
 
 impl Cursor {
-    fn new(base_delay_ms: u64) -> Self {
-        Cursor { pos: 0, last_delay_ms: None, base_delay_ms: base_delay_ms as i64 }
+    fn new(base_delay_ms: u64, latency_ms: u64) -> Self {
+        Cursor {
+            pos: 0,
+            last_delay_ms: None,
+            base_delay_ms: base_delay_ms as i64,
+            latency_ms: latency_ms as i64,
+        }
     }
 
     /// Fill `out` (interleaved) from the ring at the cursor, honoring the
     /// current delay knob and applying `gain`. Shortfalls become silence.
     fn fill(&mut self, ring: &RingBuffer, delay_ms: i64, gain: f32, out: &mut [i16]) {
         let head = ring.write_frame() as i64;
-        let total = ms_to_frames((self.base_delay_ms + delay_ms).max(0));
+        let total = ms_to_frames((self.base_delay_ms + delay_ms - self.latency_ms).max(0));
 
         match self.last_delay_ms {
             None => self.pos = head - total,
@@ -144,7 +152,7 @@ fn build_stream(
         }
     };
 
-    let mut cursor = Cursor::new(base_delay_ms);
+    let mut cursor = Cursor::new(base_delay_ms, device.latency_ms);
     let stream = {
         let ring_i16 = ring.clone();
         let dev_i16 = device.clone();
@@ -165,7 +173,7 @@ fn build_stream(
             Ok(s) => s,
             Err(e) if e.kind() == ErrorKind::UnsupportedConfig => {
                 tracing::info!(device = %device.id, "i16 output unsupported; using f32");
-                let mut cursor = Cursor::new(base_delay_ms);
+                let mut cursor = Cursor::new(base_delay_ms, device.latency_ms);
                 let mut scratch: Vec<i16> = Vec::new();
                 output.build_output_stream::<f32, _, _>(
                     config,
@@ -264,6 +272,16 @@ pub async fn run(
         };
         registry.set_state(&device.id, DeviceState::Connected);
         let since = tokio::time::Instant::now();
+        // Local playback latency is deterministic: exactly the primed
+        // backlog (plus a few ms of output buffer). Publish it so the UIs
+        // show all devices in the same terms.
+        let report_latency = |registry: &Registry| {
+            let ms = (registry.base_delay_ms as i64 + device.delay_ms()
+                - device.latency_ms as i64)
+                .max(0);
+            registry.set_measured_latency(&device.id, ms);
+        };
+        report_latency(&registry);
 
         // Hold the stream until something changes.
         loop {
@@ -284,7 +302,9 @@ pub async fn run(
                     if !device.enabled() {
                         break; // drop the stream; loop top shows Disabled
                     }
-                    // volume/delay changes are read inside the callback.
+                    // volume/delay changes are read inside the callback;
+                    // keep the reported latency in step with the knob.
+                    report_latency(&registry);
                 }
             }
         }
@@ -323,7 +343,7 @@ mod tests {
     fn cursor_anchors_and_reads() {
         let ring = RingBuffer::new(SAMPLE_RATE); // 1 s
         ring.write(&pattern(0, 8820)); // 200 ms
-        let mut c = Cursor::new(100); // 100 ms base delay
+        let mut c = Cursor::new(100, 0); // 100 ms base delay
 
         let mut out = vec![0i16; 4410 * CHANNELS];
         c.fill(&ring, 0, 1.0, &mut out);
@@ -335,7 +355,7 @@ mod tests {
     fn cursor_prestart_silence_then_audio() {
         let ring = RingBuffer::new(SAMPLE_RATE);
         ring.write(&pattern(0, 2205)); // only 50 ms exists
-        let mut c = Cursor::new(100); // wants 100 ms of backlog
+        let mut c = Cursor::new(100, 0); // wants 100 ms of backlog
 
         let mut out = vec![0i16; 4410 * CHANNELS];
         c.fill(&ring, 0, 1.0, &mut out);
@@ -348,7 +368,7 @@ mod tests {
     fn cursor_underrun_is_silence_without_advancing() {
         let ring = RingBuffer::new(SAMPLE_RATE);
         ring.write(&pattern(0, 8820));
-        let mut c = Cursor::new(100); // total 4410 behind head 8820
+        let mut c = Cursor::new(100, 0); // total 4410 behind head 8820
 
         // Consume the entire backlog → cursor reaches the head.
         let mut out = vec![0i16; 4410 * CHANNELS];
@@ -367,7 +387,7 @@ mod tests {
     fn cursor_delay_jump_and_drift_reanchor() {
         let ring = RingBuffer::new(SAMPLE_RATE * 2);
         ring.write(&pattern(0, 44100)); // 1 s of audio
-        let mut c = Cursor::new(200);
+        let mut c = Cursor::new(200, 0);
 
         let mut out = vec![0i16; 441 * CHANNELS];
         c.fill(&ring, 0, 1.0, &mut out); // anchor at head-8820
@@ -388,7 +408,7 @@ mod tests {
     fn gain_scales_samples() {
         let ring = RingBuffer::new(SAMPLE_RATE);
         ring.write(&vec![10_000i16; 200 * CHANNELS]);
-        let mut c = Cursor::new(0);
+        let mut c = Cursor::new(0, 0);
         c.pos = 0;
         c.last_delay_ms = Some(0); // skip anchoring
 

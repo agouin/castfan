@@ -103,7 +103,25 @@ axum 0.8.9, relm4 0.11.0). Complements `PLAN_MASTER.md`.
     ramp needed), pause-mute via SetMute. Yamaha auto-powers-on and
     switches input when we stream to it ("Network Standby: Auto" + "DMC
     Control: Enable" required, both defaults).
-16. **Multi-master volume** (`cast/mod.rs::volume_controller`): volume is
+16. **Latency model** (July 11): audible latency per device =
+    priming + inherent device buffering C_d (measured on this LAN: local
+    ≈0, Cast ≈5 s, Yamaha DLNA ≈10 s — additive startup buffering).
+    `latency_ms` (config; kind-based defaults for discovered devices)
+    declares C_d and is subtracted from priming so the two never stack:
+    with it set correctly, audible = base + trim for EVERY device, trims
+    sit at 0, and base_delay is the single end-to-end knob whose floor is
+    max(C_d) over enabled devices. Measurement closes the loop: stream
+    readers record an epoch frame (anchor, adjusted across delay jumps and
+    TooOld re-anchors), and device position reports (Cast `currentTime`
+    via transient media GetStatus every 15 s; DLNA `RelTime` via
+    GetPositionInfo every ~10 s, string-parsed because Yamaha emits
+    unescaped `&` in TrackURI) map into ring frames:
+    lag = head − (epoch + position×rate). Published as
+    `measured_latency_ms` (≥250 ms hysteresis) and shown in the UIs as
+    "Ns behind live". C_d floors are device firmware; escape routes:
+    custom Cast receiver app (C ~5→1-2 s), AirPlay/RAOP via a
+    sink-pinned local device for the Yamaha (~2 s vs 10 s DLNA).
+17. **Multi-master volume** (`cast/mod.rs::volume_controller`): volume is
     split into DESIRED (user/config intent, persisted, `desired_volume` in
     the API) and ACTUAL (device-reported, the `volume` UIs display). Slow
     chains (HDMI-ARC TV → AV receiver, e.g. the Family Room Philips →

@@ -99,6 +99,15 @@ pub struct DeviceConfig {
     /// Milliseconds relative to base delay (may be negative down to -base).
     #[serde(default)]
     pub delay_ms: i64,
+    /// The device's own inherent buffering latency in ms, SUBTRACTED from
+    /// stream priming so it doesn't stack on top of base+delay. With this
+    /// set correctly for every device (cast ≈5000, dlna ≈10000, local 0),
+    /// trims converge to ~0 and `base_delay_ms` becomes the single
+    /// end-to-end latency knob (its useful floor = the slowest enabled
+    /// device's inherent latency). Default when omitted: 0 for configured
+    /// devices (legacy behavior), kind-based for discovered ones.
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
     /// Show live track metadata (title/artist/art) on this device's display.
     /// Costs a stream re-LOAD per track change: ~1 s dropout and ~1 s of
     /// sync wobble on THIS device — enable for TVs, leave off for speakers.

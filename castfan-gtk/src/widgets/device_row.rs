@@ -42,6 +42,7 @@ impl DeviceRow {
         self.info.state = d.state;
         self.info.name = d.name;
         self.info.ip = d.ip;
+        self.info.measured_latency_ms = d.measured_latency_ms;
     }
 
     fn drain_pending_remote(&mut self) {
@@ -99,14 +100,18 @@ impl FactoryComponent for DeviceRow {
             #[watch]
             set_title: &self.info.name,
             #[watch]
-            set_subtitle: &if ramping(&self.info) {
-                format!(
-                    "{} · volume → {:.0}%",
-                    self.info.state.label(),
-                    self.info.desired_volume * 100.0
-                )
-            } else {
-                self.info.state.label().to_string()
+            set_subtitle: &{
+                let mut subtitle = self.info.state.label().to_string();
+                if self.info.state == castfan_types::DeviceState::Connected {
+                    if let Some(ms) = self.info.measured_latency_ms {
+                        subtitle = format!("{subtitle} · {:.1}s behind live", ms as f64 / 1000.0);
+                    }
+                }
+                if ramping(&self.info) {
+                    subtitle =
+                        format!("{subtitle} · volume → {:.0}%", self.info.desired_volume * 100.0);
+                }
+                subtitle
             },
 
             add_suffix = &gtk::Box {

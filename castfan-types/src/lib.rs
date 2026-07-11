@@ -74,6 +74,12 @@ pub struct DeviceInfo {
     /// Delay relative to the shared base delay, in milliseconds.
     /// Negative values play *earlier* than the group (bounded by base delay).
     pub delay_ms: i64,
+    /// Actual audible lag behind the live write head, in ms, computed from
+    /// the device's own playback-position reports (Cast currentTime / DLNA
+    /// RelTime). `None` until a report arrives. Approximate after delay
+    /// jumps until the next report.
+    #[serde(default)]
+    pub measured_latency_ms: Option<i64>,
 }
 
 /// Source (Spotify) playback state.

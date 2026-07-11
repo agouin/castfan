@@ -108,6 +108,7 @@ async fn main() -> anyhow::Result<()> {
             http_port: local_addr.port(),
             stream_title: cfg.spotify.device_name.clone(),
             now_playing: now_playing.clone(),
+            ring: ring.clone(),
         },
         shutdown.clone(),
     ));
@@ -120,6 +121,7 @@ async fn main() -> anyhow::Result<()> {
             http_port: local_addr.port(),
             stream_title: cfg.spotify.device_name.clone(),
             now_playing: now_playing.clone(),
+            ring: ring.clone(),
         },
         shutdown.clone(),
     ));

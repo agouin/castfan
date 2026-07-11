@@ -38,6 +38,17 @@ pub struct Device {
     addr: Mutex<Option<SocketAddr>>,
     /// Cache-buster appended to the stream URL; bumped on every LOAD.
     nonce: AtomicU64,
+    /// Inherent device buffering (ms), subtracted from stream priming so
+    /// device buffers don't stack on top of base+delay.
+    pub latency_ms: u64,
+    /// Frame index of the FIRST sample byte of the current stream response
+    /// (adjusted on delay jumps), for latency measurement: the device's
+    /// reported playback position maps to `epoch + position×rate`.
+    /// i64::MIN = no active stream.
+    stream_epoch_frame: AtomicI64,
+    /// Measured audible lag in ms (from device position reports);
+    /// i64::MIN = unknown.
+    measured_latency_ms: AtomicI64,
     /// Target of the volume controller's active ramp (0 = none;
     /// else f32 bits + 1). While set, observed volumes AT the target are
     /// held back until confirmed by a consecutive report — HDMI-ARC chains
@@ -70,6 +81,35 @@ impl Device {
         self.nonce.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    /// Stream reader bookkeeping for latency measurement: set on anchor,
+    /// shifted on delay jumps (a jump of +Δ frames back means subsequent
+    /// bytes replay older audio → epoch moves by −Δ).
+    pub fn set_stream_epoch(&self, anchor_frame: i64) {
+        self.stream_epoch_frame.store(anchor_frame, Ordering::Relaxed);
+    }
+    pub fn adjust_stream_epoch(&self, delta_frames: i64) {
+        let cur = self.stream_epoch_frame.load(Ordering::Relaxed);
+        if cur != i64::MIN {
+            self.stream_epoch_frame.store(cur + delta_frames, Ordering::Relaxed);
+        }
+    }
+    pub fn stream_epoch(&self) -> Option<i64> {
+        match self.stream_epoch_frame.load(Ordering::Relaxed) {
+            i64::MIN => None,
+            v => Some(v),
+        }
+    }
+
+    pub fn set_measured_latency_ms(&self, ms: i64) {
+        self.measured_latency_ms.store(ms, Ordering::Relaxed);
+    }
+    pub fn measured_latency_ms(&self) -> Option<i64> {
+        match self.measured_latency_ms.load(Ordering::Relaxed) {
+            i64::MIN => None,
+            v => Some(v),
+        }
+    }
+
     /// The volume controller marks its active ramp target here so
     /// [`Registry::observe_volume`] can filter target echoes.
     pub fn set_ramp_target(&self, target: Option<f32>) {
@@ -100,6 +140,7 @@ impl Device {
             volume: self.volume(),
             desired_volume: self.desired_volume(),
             delay_ms: self.delay_ms(),
+            measured_latency_ms: self.measured_latency_ms(),
         }
     }
 }
@@ -170,6 +211,12 @@ impl Registry {
                     }),
                     addr: Mutex::new(None),
                     nonce: AtomicU64::new(0),
+                    // Configured devices default to 0 (legacy behavior);
+                    // set latency_ms explicitly to stop device buffering
+                    // stacking on top of base+delay.
+                    latency_ms: d.latency_ms.unwrap_or(0),
+                    stream_epoch_frame: AtomicI64::new(i64::MIN),
+                    measured_latency_ms: AtomicI64::new(i64::MIN),
                     ramp_target_enc: AtomicU64::new(0),
                     observe_pending_at_target: AtomicBool::new(false),
                 })
@@ -225,6 +272,15 @@ impl Registry {
             }),
             addr: Mutex::new(None),
             nonce: AtomicU64::new(0),
+            // Discovered devices have no legacy trims to preserve — start
+            // them with typical inherent latencies for their protocol.
+            latency_ms: match kind {
+                DeviceKind::Cast => 5000,
+                DeviceKind::Dlna => 10_000,
+                DeviceKind::Local => 0,
+            },
+            stream_epoch_frame: AtomicI64::new(i64::MIN),
+            measured_latency_ms: AtomicI64::new(i64::MIN),
             ramp_target_enc: AtomicU64::new(0),
             observe_pending_at_target: AtomicBool::new(false),
         });
@@ -357,6 +413,21 @@ impl Registry {
         }
         self.publish(&d);
         Ok(d.info())
+    }
+
+    /// Store + publish a device's measured audible latency (only when it
+    /// moved by ≥250 ms — measurement jitter shouldn't spam the bus).
+    pub fn set_measured_latency(&self, id: &str, ms: i64) {
+        if let Some(d) = self.get(id) {
+            let changed = match d.measured_latency_ms() {
+                Some(prev) => (prev - ms).abs() >= 250,
+                None => true,
+            };
+            if changed {
+                d.set_measured_latency_ms(ms);
+                self.publish(&d);
+            }
+        }
     }
 
     /// Used by cast sessions / discovery to report progress.

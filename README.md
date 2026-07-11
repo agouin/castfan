@@ -65,6 +65,7 @@ See [`config.example.toml`](config.example.toml) — every field is commented.
 | `devices[].type` | `cast` | `cast` or `local` (this machine's audio output) |
 | `devices[].volume` | absent | Present → castfan owns the volume (asserts it at startup/reconnect); absent → the device is met where it is |
 | `devices[].delay_ms` / `enabled` | `0` / `true` | Startup defaults (runtime changes persist separately) |
+| `devices[].latency_ms` | `0` | The device's inherent buffering, subtracted from priming (see "How delay works") |
 | `devices[].metadata` | `false` | Show live track info/art on this device's display (costs ~1 s re-buffer per track change — for TVs) |
 
 ## HTTP API
@@ -84,12 +85,20 @@ See [`config.example.toml`](config.example.toml) — every field is commented.
 ## How delay works (and what to expect)
 
 Every stream trails the live write head by `base_delay_ms + delay_ms`. On
-connect a device is *primed* with that whole backlog, which lands in the
-device's own buffer; moving the delay knob replays (later) or skips (earlier)
-a slice of audio — you'll hear a small jump, then the device sits at its new
-offset. **Absolute** end-to-end latency still varies per device model (their
-internal buffering differs); the knobs are for *relative* trim between rooms,
-tuned by ear. Negative trim is bounded by the base delay.
+connect a device is *primed* with that backlog **minus its `latency_ms`**
+(its own inherent buffering — Cast receivers hold ~5 s, DLNA receivers up to
+~10 s, this machine ~0); moving the delay knob replays (later) or skips
+(earlier) a slice of audio — you'll hear a small jump, then the device sits
+at its new offset.
+
+**Minimizing latency**: set `latency_ms` per device to its real inherent
+buffering (the UIs show each device's measured "Ns behind live", computed
+from the device's own playback-position reports — tune until measured ≈
+`base_delay_ms + delay_ms`). Then all `delay_ms` trims sit at ~0 and
+`base_delay_ms` is the one knob for end-to-end latency. Its floor is the
+slowest *enabled* device's inherent latency: with a DLNA receiver on that's
+~10 s; Cast-only ~5 s; local-only near zero. Disable the slow devices you're
+not using and drop the base accordingly.
 
 Two design notes worth knowing (details in `internal/DESIGN_NOTES.md`):
 

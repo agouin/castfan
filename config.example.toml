@@ -62,6 +62,17 @@ enabled = true
 volume = 0.6
 delay_ms = 0      # relative to base_delay_ms; negative = earlier than group
 
+# latency_ms: the device's own inherent buffering, SUBTRACTED from stream
+# priming so it doesn't stack on top of base_delay + delay_ms. With this set
+# for every device (typical: cast ≈5000, dlna ≈10000, local 0), all delay_ms
+# trims converge to ~0 and base_delay_ms becomes the single end-to-end
+# latency knob — its useful floor is the slowest enabled device's inherent
+# latency. Check each device's real value in the UIs ("Ns behind live",
+# measured from the device's own playback-position reports) and tune this
+# until measured ≈ base_delay_ms + delay_ms. Default 0 (legacy behavior);
+# devices discovered at runtime default to typical values per protocol.
+#latency_ms = 5000
+
 [[devices]]
 name = "Living Room TV"
 enabled = true

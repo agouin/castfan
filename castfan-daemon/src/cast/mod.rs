@@ -39,6 +39,8 @@ pub struct CastOptions {
     pub stream_title: String,
     /// Live track info for metadata-enabled devices.
     pub now_playing: Arc<Mutex<NowPlaying>>,
+    /// Ring buffer, for latency measurement (head position).
+    pub ring: Arc<crate::ring::RingBuffer>,
 }
 
 pub async fn run(
@@ -68,8 +70,14 @@ pub async fn run(
         )));
         handles.push(tokio::spawn(volume_controller(
             registry.clone(),
-            device,
+            device.clone(),
             bus.clone(),
+            shutdown.clone(),
+        )));
+        handles.push(tokio::spawn(latency_poller(
+            registry.clone(),
+            device,
+            opts.ring.clone(),
             shutdown.clone(),
         )));
     };
@@ -702,6 +710,65 @@ async fn volume_controller(
             }
         }
     }
+}
+
+/// Measure the device's true audible lag: the receiver's reported media
+/// position (`currentTime`, seconds into OUR wav timeline) maps to a ring
+/// frame via the stream epoch; the head minus that frame is the lag. Runs
+/// over transient connections every 15 s while connected — the persistent
+/// session thread can't poll (it blocks in receive()).
+async fn latency_poller(
+    registry: Arc<Registry>,
+    device: Arc<Device>,
+    ring: Arc<crate::ring::RingBuffer>,
+    shutdown: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+        }
+        if device.state() != DeviceState::Connected {
+            continue;
+        }
+        let (Some(addr), Some(epoch)) = (device.addr(), device.stream_epoch()) else { continue };
+        let current_time = {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(fetch_media_position(addr));
+            });
+            match tokio::time::timeout(Duration::from_secs(10), rx).await {
+                Ok(Ok(Ok(Some(t)))) => t,
+                Ok(Ok(Ok(None))) => continue,
+                Ok(Ok(Err(e))) => {
+                    tracing::debug!(device = %device.id, "latency probe failed: {e}");
+                    continue;
+                }
+                _ => continue,
+            }
+        };
+        let audible_frame = epoch + (current_time as f64 * crate::ring::SAMPLE_RATE as f64) as i64;
+        let lag_ms =
+            (ring.write_frame() as i64 - audible_frame) * 1000 / crate::ring::SAMPLE_RATE as i64;
+        if (0..120_000).contains(&lag_ms) {
+            registry.set_measured_latency(&device.id, lag_ms);
+            tracing::debug!(device = %device.id, lag_ms, "measured audible latency");
+        }
+    }
+}
+
+/// Blocking: fetch the Default Media Receiver's current media time via a
+/// transient connection. `None` when no media session is active.
+fn fetch_media_position(addr: SocketAddr) -> Result<Option<f32>, rust_cast::errors::Error> {
+    let device = CastDevice::connect_without_host_verification(addr.ip().to_string(), addr.port())?;
+    device.connection.connect("receiver-0")?;
+    let status = device.receiver.get_status()?;
+    let Some(app) = status.applications.iter().find(|a| a.app_id == "CC1AD845") else {
+        return Ok(None);
+    };
+    device.connection.connect(app.transport_id.as_str())?;
+    let media = device.media.get_status(app.transport_id.as_str(), None)?;
+    Ok(media.entries.first().and_then(|e| e.current_time))
 }
 
 /// Apply on a detached thread with a deadline — a dead device must neither

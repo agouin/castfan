@@ -240,7 +240,11 @@ function updateRow(d) {
   if (!r) { r = makeRow(d); rows.set(d.id, r); $("devices").appendChild(r.el); }
   r.lastInfo = d;
   r.name.textContent = d.name;
-  r.state.textContent = stateLabels[d.state] || d.state;
+  let stateText = stateLabels[d.state] || d.state;
+  if (d.state === "connected" && d.measured_latency_ms != null) {
+    stateText += ` · ${(d.measured_latency_ms / 1000).toFixed(1)}s behind live`;
+  }
+  r.state.textContent = stateText;
   r.state.classList.toggle("hijacked", d.state === "hijacked");
   r.el.classList.toggle("off", !d.enabled);
   r.toggle.checked = d.enabled;

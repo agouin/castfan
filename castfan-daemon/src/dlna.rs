@@ -44,6 +44,8 @@ pub struct DlnaOptions {
     pub http_port: u16,
     pub stream_title: String,
     pub now_playing: Arc<Mutex<NowPlaying>>,
+    /// Ring buffer, for latency measurement (head position).
+    pub ring: Arc<crate::ring::RingBuffer>,
 }
 
 /// Control endpoints extracted from a renderer's description document.
@@ -504,6 +506,33 @@ pub async fn set_mute(eps: &Endpoints, muted: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Playback position in seconds (RelTime). Parsed with plain string ops:
+/// Yamaha's GetPositionInfo response can contain UNESCAPED `&` in TrackURI
+/// (firmware bug), which breaks real XML parsers.
+pub async fn position_secs(eps: &Endpoints) -> anyhow::Result<Option<f64>> {
+    let res = soap(
+        &eps.av_control,
+        &eps.av_service_type,
+        "GetPositionInfo",
+        "<InstanceID>0</InstanceID>",
+    )
+    .await?;
+    Ok(extract_reltime_secs(&res))
+}
+
+/// `<RelTime>H:MM:SS</RelTime>` → seconds; None for NOT_IMPLEMENTED/absent.
+fn extract_reltime_secs(xml: &str) -> Option<f64> {
+    let start = xml.find("<RelTime>")? + "<RelTime>".len();
+    let end = xml[start..].find("</RelTime>")? + start;
+    let raw = xml[start..end].trim();
+    let mut parts = raw.split(':');
+    let h: f64 = parts.next()?.trim().parse().ok()?;
+    let m: f64 = parts.next()?.trim().parse().ok()?;
+    // Seconds may carry fractions ("SS.mmm").
+    let s: f64 = parts.next()?.trim().parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
 // -------------------------------------------------------------- supervisor
 
 async fn supervise(
@@ -644,6 +673,7 @@ async fn session(
     let mut playing_yet = false;
     let mut was_paused_externally = false;
     let mut next_poll = tokio::time::Instant::now() + TRANSPORT_POLL;
+    let mut poll_tick = 0u32;
 
     let apply_volume = |desired: f32| async move {
         match set_volume(eps, desired).await {
@@ -706,6 +736,25 @@ async fn session(
                                     && registry.adopt_volume(&device.id, applied_desired, v)
                                 {
                                     applied_desired = v;
+                                }
+                            }
+                            // Measure true audible lag every ~10 s: the
+                            // renderer's RelTime maps into our wav timeline
+                            // via the stream epoch.
+                            poll_tick += 1;
+                            if poll_tick.is_multiple_of(5) {
+                                if let (Ok(Some(pos)), Some(epoch)) =
+                                    (position_secs(eps).await, device.stream_epoch())
+                                {
+                                    let audible = epoch
+                                        + (pos * crate::ring::SAMPLE_RATE as f64) as i64;
+                                    let lag_ms = (opts.ring.write_frame() as i64 - audible)
+                                        * 1000
+                                        / crate::ring::SAMPLE_RATE as i64;
+                                    if (0..120_000).contains(&lag_ms) {
+                                        registry.set_measured_latency(&device.id, lag_ms);
+                                        tracing::debug!(device = %device.id, lag_ms, "measured audible latency");
+                                    }
                                 }
                             }
                         }
@@ -924,6 +973,19 @@ mod tests {
 <CurrentTransportStatus>OK</CurrentTransportStatus>
 </u:GetTransportInfoResponse></s:Body></s:Envelope>"#;
         assert_eq!(soap_field(response, "CurrentTransportState").as_deref(), Some("PLAYING"));
+    }
+
+    #[test]
+    fn reltime_parses_leniently() {
+        // Yamaha's GetPositionInfo can contain unescaped '&' in TrackURI —
+        // string extraction must survive malformed XML around RelTime.
+        let broken = r#"<u:GetPositionInfoResponse><Track>1</Track>
+<TrackURI>http://h/x?a=1&b=2</TrackURI>
+<RelTime>0:02:35</RelTime><AbsTime>NOT_IMPLEMENTED</AbsTime></u:GetPositionInfoResponse>"#;
+        assert_eq!(extract_reltime_secs(broken), Some(155.0));
+        assert_eq!(extract_reltime_secs("<RelTime>1:00:01.500</RelTime>"), Some(3601.5));
+        assert_eq!(extract_reltime_secs("<RelTime>NOT_IMPLEMENTED</RelTime>"), None);
+        assert_eq!(extract_reltime_secs("<x/>"), None);
     }
 
     #[test]
