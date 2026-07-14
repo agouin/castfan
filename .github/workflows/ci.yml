@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # The GTK app pins relm4's `gnome_49` feature (GTK 4.20 / libadwaita
+  # 1.8), which no Ubuntu runner image ships yet — so the whole
+  # workspace builds inside a Fedora container instead. The daemon has
+  # no GTK dependency; it just rides along.
+  test:
+    name: Test (Fedora)
+    runs-on: ubuntu-latest
+    container: fedora:43
+    steps:
+      # Installed before checkout: `git` so actions/checkout uses a
+      # real clone instead of the tarball fallback, `zstd` for
+      # actions/cache, `tar` because the fedora image is minimal.
+      - name: Install system deps
+        run: |
+          dnf -y -q install gcc git tar zstd curl \
+              pkgconf-pkg-config openssl-devel alsa-lib-devel \
+              gtk4-devel libadwaita-devel
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        # `--default-toolchain none` defers to rust-toolchain.toml,
+        # which pins the toolchain and pulls rustfmt + clippy.
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: fedora-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Smoke test (real daemon, no hardware)
+        # Drives a live daemon end-to-end: REST, state persistence,
+        # WAV stream framing and pacing, SSE, graceful shutdown.
+        run: ./scripts/smoke.sh
+
+  fmt:
+    name: Rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --all -- --check

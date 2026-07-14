@@ -1,0 +1,272 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to release (e.g. v0.1.0)'
+        required: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: write
+
+jobs:
+  # Headless daemon, built directly on the oldest supported runner so
+  # the binary's glibc floor stays low (22.04 = glibc 2.35). Runtime
+  # deps are just libssl3 + libasound2, present on any current distro.
+  daemon:
+    name: Daemon ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: tag
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="${GITHUB_REF#refs/tags/}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+              libssl-dev libasound2-dev pkg-config
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.target }}-cargo-release-daemon-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+
+      - name: Build
+        run: cargo build --release --locked -p castfan-daemon
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.tag }}"
+          name="castfan-daemon-${tag}-${{ matrix.target }}"
+          staging="dist/${name}"
+          mkdir -p "${staging}"
+
+          cp target/release/castfan-daemon "${staging}/"
+          strip "${staging}/castfan-daemon"
+          cp config.example.toml README.md LICENSE "${staging}/"
+          mkdir -p "${staging}/systemd"
+          cp systemd/castfan.service "${staging}/systemd/"
+
+          ( cd dist && tar -czf "${name}.tar.gz" "${name}" )
+          rm -rf "${staging}"
+          ( cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256" )
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: castfan-daemon-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  # Desktop app, built in a Fedora 43 container because relm4's
+  # `gnome_49` feature needs GTK 4.20 / libadwaita 1.8 headers that no
+  # Ubuntu runner image ships. The resulting binary needs GTK >= 4.20
+  # at runtime (any GNOME 49-era distro).
+  gtk:
+    name: GTK app ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    container: fedora:43
+    steps:
+      # git before checkout (real clone, not tarball fallback), zstd
+      # for actions/cache, tar because the fedora image is minimal.
+      - name: Install system deps
+        run: |
+          dnf -y -q install gcc git tar zstd curl binutils \
+              pkgconf-pkg-config openssl-devel alsa-lib-devel \
+              gtk4-devel libadwaita-devel
+
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: tag
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="${GITHUB_REF#refs/tags/}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.target }}-cargo-release-gtk-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+
+      - name: Build
+        run: cargo build --release --locked -p castfan-gtk
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.tag }}"
+          name="castfan-gtk-${tag}-${{ matrix.target }}"
+          staging="dist/${name}"
+          mkdir -p "${staging}"
+
+          cp target/release/castfan-gtk "${staging}/"
+          strip "${staging}/castfan-gtk"
+          cp README.md LICENSE "${staging}/"
+          # Desktop integration: `install -Dm644` these to
+          # ~/.local/share/applications and .../icons/hicolor/scalable/apps.
+          cp castfan-gtk/resources/io.gouin.castfan.desktop "${staging}/"
+          cp castfan.svg "${staging}/io.gouin.castfan.svg"
+
+          ( cd dist && tar -czf "${name}.tar.gz" "${name}" )
+          rm -rf "${staging}"
+          ( cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256" )
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: castfan-gtk-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: [daemon, gtk]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve tag
+        id: tag
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="${GITHUB_REF#refs/tags/}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+          pattern: castfan-*
+
+      - name: Aggregate checksums
+        # One SHA256SUMS covering every asset, so a downloader can
+        # verify the whole release with a single `sha256sum -c`.
+        shell: bash
+        run: |
+          set -euo pipefail
+          ( cd dist && find . -maxdepth 1 -name '*.sha256' \
+              | sort | xargs cat > SHA256SUMS )
+
+      - name: Build release notes
+        # Install instructions live in .github/RELEASE_NOTES_TEMPLATE.md
+        # with ${TAG} / ${VERSION} placeholders; the auto-changelog from
+        # the generate-notes API is appended below them.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.tag }}"
+          export TAG="${tag}" VERSION="${tag#v}"
+
+          envsubst '${TAG} ${VERSION}' \
+              < .github/RELEASE_NOTES_TEMPLATE.md \
+              > dist/RELEASE_NOTES.md
+
+          # generate-notes needs a prior release to diff against; on
+          # the first tag it may return nothing, which is fine.
+          gh api -X POST \
+              "/repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="${tag}" \
+              --jq .body \
+              >> dist/RELEASE_NOTES.md \
+              || echo "(no auto-generated changelog)" >> dist/RELEASE_NOTES.md
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.tag }}"
+
+          prerelease_flag=""
+          if [[ "${tag}" == *-* ]]; then
+            prerelease_flag="--prerelease"
+          fi
+
+          assets=(
+            dist/castfan-*.tar.gz
+            dist/castfan-*.tar.gz.sha256
+            dist/SHA256SUMS
+          )
+
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release edit "${tag}" --notes-file dist/RELEASE_NOTES.md
+            gh release upload "${tag}" "${assets[@]}" --clobber
+          else
+            gh release create "${tag}" \
+              --title "${tag}" \
+              --verify-tag \
+              --notes-file dist/RELEASE_NOTES.md \
+              ${prerelease_flag} \
+              "${assets[@]}"
+          fi

@@ -2,3 +2,4 @@
 castfan.state.toml
 *.pcm
 castfan.toml
+/dist
