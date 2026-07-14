@@ -50,8 +50,7 @@ impl ReaderState {
     /// a device whose inherent latency exceeds base+trim simply plays as
     /// close to live as it physically can.
     fn total_frames(&self, device_delay_ms: i64) -> u64 {
-        (self.base_delay_ms as i64 + device_delay_ms - self.device.latency_ms as i64).max(0)
-            as u64
+        (self.base_delay_ms as i64 + device_delay_ms - self.device.latency_ms as i64).max(0) as u64
             * SAMPLE_RATE
             / 1000
     }
@@ -106,7 +105,10 @@ pub fn wav_stream(
                 // Pre-start frames exist only conceptually: pure silence.
                 let frames = CHUNK_FRAMES.min((-st.pos) as usize);
                 st.pos += frames as i64;
-                return Some((Ok(wav::samples_to_bytes(&vec![0i16; frames * CHANNELS])), st));
+                return Some((
+                    Ok(wav::samples_to_bytes(&vec![0i16; frames * CHANNELS])),
+                    st,
+                ));
             }
 
             match st.ring.read_at(st.pos as u64, &mut buf) {
@@ -249,7 +251,7 @@ mod tests {
 
         let mut s = Box::pin(wav_stream(ring.clone(), device.clone(), 100));
         s.next().await.unwrap().unwrap(); // header
-        // Anchored only 40 ms (1764 frames) behind head 8820.
+                                          // Anchored only 40 ms (1764 frames) behind head 8820.
         let chunk = s.next().await.unwrap().unwrap();
         assert_eq!(chunk, wav::samples_to_bytes(&pattern(8820 - 1764, 1764)));
         // Epoch recorded for latency measurement.

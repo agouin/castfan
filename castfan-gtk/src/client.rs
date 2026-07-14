@@ -82,15 +82,18 @@ impl Client {
     }
 
     pub async fn set_volume(&self, id: &str, v: f32) -> anyhow::Result<()> {
-        self.post_json(&format!("/api/devices/{id}/volume"), &SetVolume { v }).await
+        self.post_json(&format!("/api/devices/{id}/volume"), &SetVolume { v })
+            .await
     }
 
     pub async fn set_delay(&self, id: &str, ms: i64) -> anyhow::Result<()> {
-        self.post_json(&format!("/api/devices/{id}/delay"), &SetDelay { ms }).await
+        self.post_json(&format!("/api/devices/{id}/delay"), &SetDelay { ms })
+            .await
     }
 
     pub async fn set_enabled(&self, id: &str, on: bool) -> anyhow::Result<()> {
-        self.post_json(&format!("/api/devices/{id}/enabled"), &SetEnabled { on }).await
+        self.post_json(&format!("/api/devices/{id}/enabled"), &SetEnabled { on })
+            .await
     }
 
     /// Fetch arbitrary bytes (cover art; may be an external https URL).

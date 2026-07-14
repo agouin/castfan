@@ -116,7 +116,12 @@ fn merge(current: &NowPlaying, update: Update) -> Option<NowPlaying> {
     let mut next = current.clone();
     match update {
         Update::State(s) => next.state = s,
-        Update::Track { title, artist, album, art_url } => {
+        Update::Track {
+            title,
+            artist,
+            album,
+            art_url,
+        } => {
             next.title = Some(title);
             next.artist = artist;
             next.album = album;
@@ -223,7 +228,12 @@ async fn start_session(
         spirc_fut.await;
         pump.abort();
     });
-    Ok(ActiveSession { spirc, session, task, since: tokio::time::Instant::now() })
+    Ok(ActiveSession {
+        spirc,
+        session,
+        task,
+        since: tokio::time::Instant::now(),
+    })
 }
 
 async fn stop_session(active: &mut Option<ActiveSession>) {
@@ -248,7 +258,10 @@ pub async fn run(
     std::fs::create_dir_all(&cache_dir)
         .with_context(|| format!("creating cache dir {}", cache_dir.display()))?;
     let device_id = stable_device_id(&cfg.device_name);
-    let session_config = SessionConfig { device_id: device_id.clone(), ..SessionConfig::default() };
+    let session_config = SessionConfig {
+        device_id: device_id.clone(),
+        ..SessionConfig::default()
+    };
     let cache = Cache::new(Some(&cache_dir), Some(&cache_dir), None, None)
         .context("opening credential cache")?;
 
@@ -276,9 +289,8 @@ pub async fn run(
     };
     tracing::info!(name = %cfg.device_name, "visible in the Spotify device picker");
 
-    let mixer: Arc<dyn Mixer> = Arc::new(
-        SoftMixer::open(MixerConfig::default()).context("opening soft mixer")?,
-    );
+    let mixer: Arc<dyn Mixer> =
+        Arc::new(SoftMixer::open(MixerConfig::default()).context("opening soft mixer")?);
     let player_config = PlayerConfig {
         bitrate: match cfg.bitrate {
             96 => Bitrate::Bitrate96,

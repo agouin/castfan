@@ -203,7 +203,11 @@ impl Component for App {
         }
     }
 
-    fn init(url: Self::Init, root: Self::Root, sender: ComponentSender<Self>) -> ComponentParts<Self> {
+    fn init(
+        url: Self::Init,
+        root: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
         let client = Client::new(url);
         let devices = FactoryVecDeque::builder()
             .launch(gtk::ListBox::default())
@@ -267,7 +271,12 @@ impl Component for App {
         }
     }
 
-    fn update_cmd(&mut self, msg: Self::CommandOutput, sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update_cmd(
+        &mut self,
+        msg: Self::CommandOutput,
+        sender: ComponentSender<Self>,
+        _root: &Self::Root,
+    ) {
         match msg {
             AppCmd::SseOpen => {
                 self.connected = true;
@@ -279,7 +288,8 @@ impl Component for App {
                 self.connected = false;
                 if self.was_connected {
                     self.was_connected = false;
-                    self.toaster.toast(&format!("Daemon disconnected: {reason}"));
+                    self.toaster
+                        .toast(&format!("Daemon disconnected: {reason}"));
                 }
             }
             AppCmd::SseEvent(ApiEvent::DeviceChanged { device }) => self.apply_device(device),

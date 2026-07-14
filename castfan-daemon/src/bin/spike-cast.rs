@@ -50,10 +50,12 @@ fn discover(name: &str, timeout: Duration) -> anyhow::Result<SocketAddr> {
     let deadline = Instant::now() + timeout;
     let mut found = None;
     while found.is_none() && Instant::now() < deadline {
-        if let Ok(ServiceEvent::ServiceResolved(info)) =
-            rx.recv_timeout(Duration::from_millis(250))
+        if let Ok(ServiceEvent::ServiceResolved(info)) = rx.recv_timeout(Duration::from_millis(250))
         {
-            let friendly = info.get_property_val_str("fn").unwrap_or_default().to_string();
+            let friendly = info
+                .get_property_val_str("fn")
+                .unwrap_or_default()
+                .to_string();
             println!("  seen: {friendly}");
             if friendly == name {
                 if let Some(ip) = info.get_addresses_v4().into_iter().next() {
@@ -86,13 +88,22 @@ fn main() -> anyhow::Result<()> {
     device.connection.connect("receiver-0")?;
     device.heartbeat.ping()?;
 
-    let app = device.receiver.launch_app(&CastDeviceApp::DefaultMediaReceiver)?;
-    println!("→ launched {} (session {})", app.display_name, app.session_id);
+    let app = device
+        .receiver
+        .launch_app(&CastDeviceApp::DefaultMediaReceiver)?;
+    println!(
+        "→ launched {} (session {})",
+        app.display_name, app.session_id
+    );
     device.connection.connect(app.transport_id.as_str())?;
 
     let media = Media {
         content_id: args.url.clone(),
-        stream_type: if args.live { StreamType::Live } else { StreamType::Buffered },
+        stream_type: if args.live {
+            StreamType::Live
+        } else {
+            StreamType::Buffered
+        },
         content_type: args.content_type.clone(),
         metadata: Some(Metadata::MusicTrack(MusicTrackMediaMetadata {
             title: Some("castfan spike".into()),

@@ -350,7 +350,11 @@ mod tests {
         let mut st = RuntimeState::default();
         st.devices.insert(
             "kitchen-speaker".into(),
-            DeviceOverride { volume: Some(0.8), delay_ms: Some(-250), enabled: Some(false) },
+            DeviceOverride {
+                volume: Some(0.8),
+                delay_ms: Some(-250),
+                enabled: Some(false),
+            },
         );
         st.save(&path).unwrap();
         assert_eq!(RuntimeState::load(&path), st);

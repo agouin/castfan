@@ -197,7 +197,10 @@ impl FactoryComponent for DeviceRow {
                 let generation = self.vol_gen;
                 sender.oneshot_command(async move {
                     tokio::time::sleep(DEBOUNCE).await;
-                    RowCmd::VolDebounced { generation, v: v as f32 }
+                    RowCmd::VolDebounced {
+                        generation,
+                        v: v as f32,
+                    }
                 });
             }
             RowMsg::DelayInput(v) => {

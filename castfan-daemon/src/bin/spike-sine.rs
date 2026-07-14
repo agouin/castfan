@@ -38,8 +38,7 @@ struct Args {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
     let args = Args::parse();
@@ -134,7 +133,10 @@ fn cast_tone(name: &str, port: u16) -> anyhow::Result<()> {
         {
             if info.get_property_val_str("fn") == Some(name) {
                 if let Some(ip) = info.get_addresses_v4().into_iter().next() {
-                    addr = Some(std::net::SocketAddr::new(std::net::IpAddr::V4(ip), info.get_port()));
+                    addr = Some(std::net::SocketAddr::new(
+                        std::net::IpAddr::V4(ip),
+                        info.get_port(),
+                    ));
                 }
             }
         }
@@ -148,7 +150,9 @@ fn cast_tone(name: &str, port: u16) -> anyhow::Result<()> {
 
     let device = CastDevice::connect_without_host_verification(addr.ip().to_string(), addr.port())?;
     device.connection.connect("receiver-0")?;
-    let app = device.receiver.launch_app(&CastDeviceApp::DefaultMediaReceiver)?;
+    let app = device
+        .receiver
+        .launch_app(&CastDeviceApp::DefaultMediaReceiver)?;
     device.connection.connect(app.transport_id.as_str())?;
     device.media.load(
         app.transport_id.as_str(),

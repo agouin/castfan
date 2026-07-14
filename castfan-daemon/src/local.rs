@@ -117,7 +117,10 @@ impl Cursor {
 }
 
 fn fatal(kind: ErrorKind) -> bool {
-    matches!(kind, ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated)
+    matches!(
+        kind,
+        ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated
+    )
 }
 
 fn build_stream(
@@ -276,8 +279,7 @@ pub async fn run(
         // backlog (plus a few ms of output buffer). Publish it so the UIs
         // show all devices in the same terms.
         let report_latency = |registry: &Registry| {
-            let ms = (registry.base_delay_ms as i64 + device.delay_ms()
-                - device.latency_ms as i64)
+            let ms = (registry.base_delay_ms as i64 + device.delay_ms() - device.latency_ms as i64)
                 .max(0);
             registry.set_measured_latency(&device.id, ms);
         };

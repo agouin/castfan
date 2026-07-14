@@ -72,7 +72,11 @@ pub struct SessionParams {
 
 impl SessionParams {
     fn next_url(&self) -> String {
-        format!("{}?nonce={}", self.stream_url_base, self.device.bump_nonce())
+        format!(
+            "{}?nonce={}",
+            self.stream_url_base,
+            self.device.bump_nonce()
+        )
     }
 
     /// Metadata-enabled devices show the current track; others just the
@@ -130,22 +134,27 @@ fn session_inner(
 
     touch();
     // Real Cast devices use self-signed certs; the verifying connect cannot work.
-    let device =
-        CastDevice::connect_without_host_verification(params.addr.ip().to_string(), params.addr.port())?;
+    let device = CastDevice::connect_without_host_verification(
+        params.addr.ip().to_string(),
+        params.addr.port(),
+    )?;
     device.connection.connect(RECEIVER_0)?;
     device.heartbeat.ping()?;
     touch();
 
-    let app = device.receiver.launch_app(&CastDeviceApp::DefaultMediaReceiver)?;
+    let app = device
+        .receiver
+        .launch_app(&CastDeviceApp::DefaultMediaReceiver)?;
     // Media commands are NAKed without a virtual connection to the app.
     device.connection.connect(app.transport_id.as_str())?;
     touch();
 
     let url = params.next_url();
     let media = params.build_media(url.clone());
-    let load_status = device
-        .media
-        .load(app.transport_id.as_str(), app.session_id.as_str(), &media)?;
+    let load_status =
+        device
+            .media
+            .load(app.transport_id.as_str(), app.session_id.as_str(), &media)?;
     // Track OUR media session so that metadata re-LOADs (which make the
     // receiver report the replaced media as Interrupted) are never mistaken
     // for a hijack.
@@ -187,7 +196,10 @@ fn session_inner(
                 // after — they are stale, not a hijack. A real takeover
                 // shows another app (and a user-initiated stop arrives as
                 // ConnectionResponse::Close / media Interrupted).
-                let ours = status.applications.iter().any(|a| a.session_id == app.session_id);
+                let ours = status
+                    .applications
+                    .iter()
+                    .any(|a| a.session_id == app.session_id);
                 if !status.applications.is_empty() && !ours {
                     tracing::warn!(device = %device_id, "another app took over the receiver");
                     return Ok(SessionEnd::Hijacked);

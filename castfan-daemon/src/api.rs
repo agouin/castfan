@@ -24,9 +24,7 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use castfan_types::{
-    ApiEvent, DeviceInfo, Health, NowPlaying, SetDelay, SetEnabled, SetVolume,
-};
+use castfan_types::{ApiEvent, DeviceInfo, Health, NowPlaying, SetDelay, SetEnabled, SetVolume};
 use futures_util::stream::{self, Stream, StreamExt};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -57,7 +55,10 @@ impl AppState {
     fn persist(&self) {
         let _guard = self.persist_lock.lock();
         if let Err(e) = self.registry.runtime_state().save(&self.state_path) {
-            tracing::warn!("failed to persist state to {}: {e}", self.state_path.display());
+            tracing::warn!(
+                "failed to persist state to {}: {e}",
+                self.state_path.display()
+            );
         }
     }
 
@@ -241,22 +242,33 @@ async fn sse_events(
     let rx = st.bus.subscribe();
     let backlog = st.snapshot_events();
 
-    let events = stream::unfold(SseState { rx, backlog, app: st.clone() }, |mut s| async move {
-        loop {
-            if let Some(ev) = s.backlog.pop_front() {
-                return Some((ev, s));
-            }
-            match s.rx.recv().await {
-                Ok(ev) => return Some((ev, s)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::debug!("SSE client lagged {n} events; re-syncing with snapshot");
-                    s.backlog = s.app.snapshot_events();
+    let events = stream::unfold(
+        SseState {
+            rx,
+            backlog,
+            app: st.clone(),
+        },
+        |mut s| async move {
+            loop {
+                if let Some(ev) = s.backlog.pop_front() {
+                    return Some((ev, s));
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                match s.rx.recv().await {
+                    Ok(ev) => return Some((ev, s)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::debug!("SSE client lagged {n} events; re-syncing with snapshot");
+                        s.backlog = s.app.snapshot_events();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
             }
-        }
+        },
+    )
+    .map(|ev| {
+        Ok(SseEvent::default()
+            .json_data(&ev)
+            .expect("ApiEvent serializes"))
     })
-    .map(|ev| Ok(SseEvent::default().json_data(&ev).expect("ApiEvent serializes")))
     .take_until(st.shutdown.clone().cancelled_owned());
     Sse::new(events).keep_alive(KeepAlive::default())
 }
@@ -293,7 +305,9 @@ mod tests {
     }
 
     async fn body_json(res: Response) -> serde_json::Value {
-        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
         serde_json::from_slice(&bytes).unwrap()
     }
 

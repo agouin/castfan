@@ -73,7 +73,12 @@ fn http() -> &'static reqwest::Client {
     })
 }
 
-pub async fn run(registry: Arc<Registry>, bus: Bus, opts: DlnaOptions, shutdown: CancellationToken) {
+pub async fn run(
+    registry: Arc<Registry>,
+    bus: Bus,
+    opts: DlnaOptions,
+    shutdown: CancellationToken,
+) {
     let opts = Arc::new(opts);
     let endpoints: EndpointMap = Arc::new(Mutex::new(HashMap::new()));
     let mut rx = bus.subscribe();
@@ -128,7 +133,11 @@ pub async fn run(registry: Arc<Registry>, bus: Bus, opts: DlnaOptions, shutdown:
 
 // ---------------------------------------------------------------- discovery
 
-async fn discovery_task(registry: Arc<Registry>, endpoints: EndpointMap, shutdown: CancellationToken) {
+async fn discovery_task(
+    registry: Arc<Registry>,
+    endpoints: EndpointMap,
+    shutdown: CancellationToken,
+) {
     // LOCATION → last successful parse; avoids re-fetching descriptions.
     let mut known: HashMap<String, ()> = HashMap::new();
     loop {
@@ -150,7 +159,9 @@ async fn discovery_task(registry: Arc<Registry>, endpoints: EndpointMap, shutdow
                             // Match by friendly name (same rule as Cast).
                             for device in registry.all() {
                                 if device.kind == DeviceKind::Dlna && device.name == name {
-                                    endpoints.lock().insert(device.id.clone(), (addr, eps.clone()));
+                                    endpoints
+                                        .lock()
+                                        .insert(device.id.clone(), (addr, eps.clone()));
                                     if device.addr() != Some(addr) {
                                         tracing::info!(device = %device.id, %addr, %location, "dlna renderer resolved");
                                     }
@@ -187,14 +198,18 @@ pub async fn discover_once() -> anyhow::Result<Vec<(SocketAddr, Endpoints)>> {
 
 /// One M-SEARCH round: returns deduped LOCATION urls of MediaRenderers.
 async fn scan() -> anyhow::Result<Vec<String>> {
-    let sock = UdpSocket::bind("0.0.0.0:0").await.context("binding ssdp socket")?;
+    let sock = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .context("binding ssdp socket")?;
     sock.set_multicast_ttl_v4(2).ok();
     let msearch = format!(
         "M-SEARCH * HTTP/1.1\r\nHOST: {SSDP_ADDR}\r\nMAN: \"ssdp:discover\"\r\nMX: 3\r\nST: {MEDIA_RENDERER}\r\n\r\n"
     );
     // UDP: fire twice for reliability (UDA recommendation).
     for _ in 0..2 {
-        sock.send_to(msearch.as_bytes(), SSDP_ADDR).await.context("sending M-SEARCH")?;
+        sock.send_to(msearch.as_bytes(), SSDP_ADDR)
+            .await
+            .context("sending M-SEARCH")?;
     }
 
     let mut locations = Vec::new();
@@ -225,7 +240,9 @@ async fn scan() -> anyhow::Result<Vec<String>> {
 fn header_value(datagram: &str, name: &str) -> Option<String> {
     datagram.lines().find_map(|line| {
         let (k, v) = line.split_once(':')?;
-        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        k.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| v.trim().to_string())
     })
 }
 
@@ -322,7 +339,10 @@ fn parse_description(xml: &str, base: &str) -> anyhow::Result<Endpoints> {
     let mut av: Option<(String, String)> = None; // (serviceType, controlURL)
     let mut rc: Option<(String, String)> = None;
 
-    for device in doc.descendants().filter(|n| n.tag_name().name() == "device") {
+    for device in doc
+        .descendants()
+        .filter(|n| n.tag_name().name() == "device")
+    {
         let dtype = child_text(device, "deviceType").unwrap_or("");
         if !dtype.starts_with("urn:schemas-upnp-org:device:MediaRenderer:") {
             continue;
@@ -330,7 +350,9 @@ fn parse_description(xml: &str, base: &str) -> anyhow::Result<Endpoints> {
         friendly_name = child_text(device, "friendlyName").map(str::to_string);
         for service in own_services(device) {
             let stype = child_text(service, "serviceType").unwrap_or("").to_string();
-            let Some(control) = child_text(service, "controlURL") else { continue };
+            let Some(control) = child_text(service, "controlURL") else {
+                continue;
+            };
             let control = resolve(base, control);
             // Version-agnostic prefix match; SOAPACTION echoes the
             // advertised URN verbatim.
@@ -361,7 +383,10 @@ fn parse_description(xml: &str, base: &str) -> anyhow::Result<Endpoints> {
 /// SCPDURL of the MediaRenderer's own RenderingControl service.
 fn parse_scpd_url(xml: &str, base: &str) -> Option<String> {
     let doc = roxmltree::Document::parse(xml).ok()?;
-    for device in doc.descendants().filter(|n| n.tag_name().name() == "device") {
+    for device in doc
+        .descendants()
+        .filter(|n| n.tag_name().name() == "device")
+    {
         let dtype = child_text(device, "deviceType").unwrap_or("");
         if !dtype.starts_with("urn:schemas-upnp-org:device:MediaRenderer:") {
             continue;
@@ -379,7 +404,10 @@ fn parse_scpd_url(xml: &str, base: &str) -> Option<String> {
 /// Maximum of the `Volume` state variable's allowedValueRange in an SCPD.
 fn parse_volume_max(scpd_xml: &str) -> Option<u32> {
     let doc = roxmltree::Document::parse(scpd_xml).ok()?;
-    for var in doc.descendants().filter(|n| n.tag_name().name() == "stateVariable") {
+    for var in doc
+        .descendants()
+        .filter(|n| n.tag_name().name() == "stateVariable")
+    {
         if tag_text(var, "name") == Some("Volume") {
             return tag_text(var, "maximum").and_then(|m| m.parse().ok());
         }
@@ -396,7 +424,12 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-async fn soap(control_url: &str, service_type: &str, action: &str, args: &str) -> anyhow::Result<String> {
+async fn soap(
+    control_url: &str,
+    service_type: &str,
+    action: &str,
+    args: &str,
+) -> anyhow::Result<String> {
     let body = format!(
         r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="{service_type}">{args}</u:{action}></s:Body></s:Envelope>"#
     );
@@ -443,7 +476,13 @@ pub async fn set_uri(eps: &Endpoints, stream_url: &str, title: &str) -> anyhow::
         "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{didl}</CurrentURIMetaData>",
         xml_escape(stream_url)
     );
-    soap(&eps.av_control, &eps.av_service_type, "SetAVTransportURI", &args).await?;
+    soap(
+        &eps.av_control,
+        &eps.av_service_type,
+        "SetAVTransportURI",
+        &args,
+    )
+    .await?;
     Ok(())
 }
 
@@ -459,7 +498,13 @@ pub async fn play(eps: &Endpoints) -> anyhow::Result<()> {
 }
 
 pub async fn stop(eps: &Endpoints) -> anyhow::Result<()> {
-    soap(&eps.av_control, &eps.av_service_type, "Stop", "<InstanceID>0</InstanceID>").await?;
+    soap(
+        &eps.av_control,
+        &eps.av_service_type,
+        "Stop",
+        "<InstanceID>0</InstanceID>",
+    )
+    .await?;
     Ok(())
 }
 
@@ -471,7 +516,8 @@ pub async fn transport_state(eps: &Endpoints) -> anyhow::Result<String> {
         "<InstanceID>0</InstanceID>",
     )
     .await?;
-    soap_field(&res, "CurrentTransportState").ok_or_else(|| anyhow!("no transport state in response"))
+    soap_field(&res, "CurrentTransportState")
+        .ok_or_else(|| anyhow!("no transport state in response"))
 }
 
 pub async fn set_volume(eps: &Endpoints, v: f32) -> anyhow::Result<()> {
@@ -858,9 +904,15 @@ mod tests {
         let eps = parse_description(YAMAHA_DESC, "http://192.168.1.5:49154").unwrap();
         assert_eq!(eps.friendly_name, "RX-V6A BD3B32");
         assert_eq!(eps.av_control, "http://192.168.1.5:49154/AVTransport/ctrl");
-        assert_eq!(eps.av_service_type, "urn:schemas-upnp-org:service:AVTransport:1");
+        assert_eq!(
+            eps.av_service_type,
+            "urn:schemas-upnp-org:service:AVTransport:1"
+        );
         // Missing leading slash tolerated:
-        assert_eq!(eps.rc_control, "http://192.168.1.5:49154/RenderingControl/ctrl");
+        assert_eq!(
+            eps.rc_control,
+            "http://192.168.1.5:49154/RenderingControl/ctrl"
+        );
         assert_eq!(eps.vol_max, 100);
     }
 
@@ -932,7 +984,10 @@ mod tests {
         assert_eq!(eps.friendly_name, "TV Renderer");
         assert_eq!(eps.av_control, "http://h:1/tv/av");
         // Version :2 accepted, URN echoed verbatim for SOAPACTION.
-        assert_eq!(eps.av_service_type, "urn:schemas-upnp-org:service:AVTransport:2");
+        assert_eq!(
+            eps.av_service_type,
+            "urn:schemas-upnp-org:service:AVTransport:2"
+        );
     }
 
     #[test]
@@ -972,7 +1027,10 @@ mod tests {
 <CurrentTransportState>PLAYING</CurrentTransportState>
 <CurrentTransportStatus>OK</CurrentTransportStatus>
 </u:GetTransportInfoResponse></s:Body></s:Envelope>"#;
-        assert_eq!(soap_field(response, "CurrentTransportState").as_deref(), Some("PLAYING"));
+        assert_eq!(
+            soap_field(response, "CurrentTransportState").as_deref(),
+            Some("PLAYING")
+        );
     }
 
     #[test]
@@ -983,8 +1041,14 @@ mod tests {
 <TrackURI>http://h/x?a=1&b=2</TrackURI>
 <RelTime>0:02:35</RelTime><AbsTime>NOT_IMPLEMENTED</AbsTime></u:GetPositionInfoResponse>"#;
         assert_eq!(extract_reltime_secs(broken), Some(155.0));
-        assert_eq!(extract_reltime_secs("<RelTime>1:00:01.500</RelTime>"), Some(3601.5));
-        assert_eq!(extract_reltime_secs("<RelTime>NOT_IMPLEMENTED</RelTime>"), None);
+        assert_eq!(
+            extract_reltime_secs("<RelTime>1:00:01.500</RelTime>"),
+            Some(3601.5)
+        );
+        assert_eq!(
+            extract_reltime_secs("<RelTime>NOT_IMPLEMENTED</RelTime>"),
+            None
+        );
         assert_eq!(extract_reltime_secs("<x/>"), None);
     }
 

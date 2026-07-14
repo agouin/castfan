@@ -79,15 +79,17 @@ fn device_id(name: &str) -> String {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
     let args = Args::parse();
 
     std::fs::create_dir_all(&args.cache)?;
     let device_id = device_id(&args.name);
-    let session_config = SessionConfig { device_id: device_id.clone(), ..SessionConfig::default() };
+    let session_config = SessionConfig {
+        device_id: device_id.clone(),
+        ..SessionConfig::default()
+    };
     let cache = Cache::new(Some(&args.cache), Some(&args.cache), None, None)?;
 
     let mut discovery = Discovery::builder(device_id, session_config.client_id.clone())
@@ -96,14 +98,20 @@ async fn main() -> anyhow::Result<()> {
         .port(0)
         .launch()
         .context("launching zeroconf discovery")?;
-    println!("→ open Spotify on your phone and pick “{}” in the device picker", args.name);
+    println!(
+        "→ open Spotify on your phone and pick “{}” in the device picker",
+        args.name
+    );
 
     let credentials = match cache.credentials() {
         Some(c) => {
             println!("→ using cached credentials");
             c
         }
-        None => discovery.next().await.context("discovery ended before credentials")?,
+        None => discovery
+            .next()
+            .await
+            .context("discovery ended before credentials")?,
     };
 
     let bytes = Arc::new(AtomicU64::new(0));
@@ -114,19 +122,26 @@ async fn main() -> anyhow::Result<()> {
         PlayerConfig::default(),
         session.clone(),
         Box::new(NoOpVolume),
-        move || Box::new(FileSink { file, bytes: sink_bytes }),
+        move || {
+            Box::new(FileSink {
+                file,
+                bytes: sink_bytes,
+            })
+        },
     );
     let mixer: Arc<dyn Mixer> = Arc::new(SoftMixer::open(MixerConfig::default())?);
-    let (spirc, spirc_fut) =
-        Spirc::new(
-            ConnectConfig { name: args.name.clone(), ..ConnectConfig::default() },
-            session,
-            credentials,
-            player,
-            mixer,
-        )
-        .await
-        .context("starting Spirc")?;
+    let (spirc, spirc_fut) = Spirc::new(
+        ConnectConfig {
+            name: args.name.clone(),
+            ..ConnectConfig::default()
+        },
+        session,
+        credentials,
+        player,
+        mixer,
+    )
+    .await
+    .context("starting Spirc")?;
     let spirc_task = tokio::spawn(spirc_fut);
 
     // Throughput meter: healthy playback is 176 400 bytes/s.
@@ -154,6 +169,9 @@ async fn main() -> anyhow::Result<()> {
 
     let total = bytes.load(Ordering::Relaxed);
     println!("captured {total} bytes to {}", args.out.display());
-    println!("verify:  aplay -f S16_LE -r 44100 -c 2 {}", args.out.display());
+    println!(
+        "verify:  aplay -f S16_LE -r 44100 -c 2 {}",
+        args.out.display()
+    );
     Ok(())
 }

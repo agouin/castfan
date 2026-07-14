@@ -53,12 +53,14 @@ pub async fn run(
     // Subscribe before the initial sweep so devices discovered in between
     // are not missed.
     let mut rx = bus.subscribe();
-    let mut handles = vec![tokio::spawn(discovery_task(registry.clone(), shutdown.clone()))];
+    let mut handles = vec![tokio::spawn(discovery_task(
+        registry.clone(),
+        shutdown.clone(),
+    ))];
     let mut supervised = std::collections::HashSet::new();
 
     let mut spawn_for = |device: Arc<Device>, handles: &mut Vec<tokio::task::JoinHandle<()>>| {
-        if device.kind != castfan_types::DeviceKind::Cast || !supervised.insert(device.id.clone())
-        {
+        if device.kind != castfan_types::DeviceKind::Cast || !supervised.insert(device.id.clone()) {
             return;
         }
         handles.push(tokio::spawn(supervise(
@@ -231,8 +233,8 @@ async fn watch_session(
     let mut reload_at: Option<tokio::time::Instant> = None;
     let mut last_reload = tokio::time::Instant::now() - METADATA_RELOAD_MIN_INTERVAL;
     loop {
-        let deadline = reload_at
-            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1));
+        let deadline =
+            reload_at.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1));
         tokio::select! {
             _ = shutdown.cancelled() => {
                 let _ = cmd_tx.send(Cmd::Quit);
@@ -318,8 +320,12 @@ async fn supervise(
         };
 
         registry.set_state(&device.id, DeviceState::Connecting);
-        let stream_url_base =
-            stream_url_base(opts.advertise_host.as_deref(), addr, opts.http_port, &device.id);
+        let stream_url_base = stream_url_base(
+            opts.advertise_host.as_deref(),
+            addr,
+            opts.http_port,
+            &device.id,
+        );
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let initial_track = {
             let np = opts.now_playing.lock();
@@ -394,12 +400,14 @@ async fn run_session_watched(
 ) -> SessionEnd {
     let activity = Arc::new(AtomicU64::new(now_secs()));
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
-    let thread = std::thread::Builder::new().name(format!("cast-{}", device.id)).spawn({
-        let activity = activity.clone();
-        move || {
-            let _ = done_tx.send(session::run_session(registry, params, cmd_rx, activity));
-        }
-    });
+    let thread = std::thread::Builder::new()
+        .name(format!("cast-{}", device.id))
+        .spawn({
+            let activity = activity.clone();
+            move || {
+                let _ = done_tx.send(session::run_session(registry, params, cmd_rx, activity));
+            }
+        });
     if let Err(e) = thread {
         return SessionEnd::Error(format!("failed to spawn session thread: {e}"));
     }
@@ -672,7 +680,8 @@ async fn volume_controller(
                 );
                 // Adopt the other master's value as intent — but never
                 // rewrite an authoritative config target.
-                if !device.authoritative_volume && registry.adopt_volume(&device.id, r.target, actual)
+                if !device.authoritative_volume
+                    && registry.adopt_volume(&device.id, r.target, actual)
                 {
                     last_desired = actual;
                 }
@@ -731,7 +740,9 @@ async fn latency_poller(
         if device.state() != DeviceState::Connected {
             continue;
         }
-        let (Some(addr), Some(epoch)) = (device.addr(), device.stream_epoch()) else { continue };
+        let (Some(addr), Some(epoch)) = (device.addr(), device.stream_epoch()) else {
+            continue;
+        };
         let current_time = {
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {

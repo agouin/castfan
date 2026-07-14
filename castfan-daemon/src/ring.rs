@@ -77,7 +77,10 @@ impl RingBuffer {
         // Only the tail of an oversized write can survive; skip the rest
         // but still account for the skipped frames in write_frame.
         let (skip_samples, samples) = if samples.len() > cap_samples {
-            (samples.len() - cap_samples, &samples[samples.len() - cap_samples..])
+            (
+                samples.len() - cap_samples,
+                &samples[samples.len() - cap_samples..],
+            )
         } else {
             (0, samples)
         };
@@ -167,8 +170,17 @@ pub fn source_channel(ring: Arc<RingBuffer>, queue_chunks: usize) -> (SourceQueu
     let (tx, rx) = std::sync::mpsc::sync_channel(queue_chunks);
     let queued_samples = Arc::new(AtomicI64::new(0));
     (
-        SourceQueue { tx, queued_samples: queued_samples.clone() },
-        RingClock { ring, rx, queued_samples, carry: Vec::new(), carry_off: 0 },
+        SourceQueue {
+            tx,
+            queued_samples: queued_samples.clone(),
+        },
+        RingClock {
+            ring,
+            rx,
+            queued_samples,
+            carry: Vec::new(),
+            carry_off: 0,
+        },
     )
 }
 
@@ -194,8 +206,7 @@ impl RingClock {
                 _ = interval.tick() => {}
             }
 
-            let target =
-                (start.elapsed().as_nanos() * SAMPLE_RATE as u128 / 1_000_000_000) as u64;
+            let target = (start.elapsed().as_nanos() * SAMPLE_RATE as u128 / 1_000_000_000) as u64;
             let mut owed = target.saturating_sub(written);
             if owed > self.ring.capacity_frames {
                 written += owed - self.ring.capacity_frames;
@@ -304,7 +315,10 @@ mod tests {
         assert_eq!(ring.read_at(50, &mut out), ReadResult::Ok(100));
         assert_eq!(out, pattern(50, 100));
 
-        assert_eq!(ring.read_at(49, &mut out), ReadResult::TooOld { oldest: 50 });
+        assert_eq!(
+            ring.read_at(49, &mut out),
+            ReadResult::TooOld { oldest: 50 }
+        );
 
         // Read straddling the physical wrap point.
         let mut out = vec![0i16; 10 * CHANNELS];
@@ -354,7 +368,10 @@ mod tests {
         assert_eq!(out, real);
         // …followed by silence.
         let mut out = vec![0i16; 100 * CHANNELS];
-        assert_eq!(ring.read_at(SAMPLE_RATE / 10, &mut out), ReadResult::Ok(100));
+        assert_eq!(
+            ring.read_at(SAMPLE_RATE / 10, &mut out),
+            ReadResult::Ok(100)
+        );
         assert!(out.iter().all(|&s| s == 0));
 
         shutdown.cancel();

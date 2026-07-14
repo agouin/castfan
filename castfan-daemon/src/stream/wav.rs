@@ -60,7 +60,10 @@ mod tests {
         assert_eq!(u16::from_le_bytes(h[32..34].try_into().unwrap()), 4);
         assert_eq!(u16::from_le_bytes(h[34..36].try_into().unwrap()), 16);
         assert_eq!(&h[36..40], b"data");
-        assert_eq!(u32::from_le_bytes(h[40..44].try_into().unwrap()), 0xFFFF_FFFF);
+        assert_eq!(
+            u32::from_le_bytes(h[40..44].try_into().unwrap()),
+            0xFFFF_FFFF
+        );
     }
 
     #[test]

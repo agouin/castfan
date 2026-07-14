@@ -85,12 +85,14 @@ impl Device {
     /// shifted on delay jumps (a jump of +Δ frames back means subsequent
     /// bytes replay older audio → epoch moves by −Δ).
     pub fn set_stream_epoch(&self, anchor_frame: i64) {
-        self.stream_epoch_frame.store(anchor_frame, Ordering::Relaxed);
+        self.stream_epoch_frame
+            .store(anchor_frame, Ordering::Relaxed);
     }
     pub fn adjust_stream_epoch(&self, delta_frames: i64) {
         let cur = self.stream_epoch_frame.load(Ordering::Relaxed);
         if cur != i64::MIN {
-            self.stream_epoch_frame.store(cur + delta_frames, Ordering::Relaxed);
+            self.stream_epoch_frame
+                .store(cur + delta_frames, Ordering::Relaxed);
         }
     }
     pub fn stream_epoch(&self) -> Option<i64> {
@@ -118,7 +120,8 @@ impl Device {
             None => 0,
         };
         if self.ramp_target_enc.swap(enc, Ordering::Relaxed) != enc {
-            self.observe_pending_at_target.store(false, Ordering::Relaxed);
+            self.observe_pending_at_target
+                .store(false, Ordering::Relaxed);
         }
     }
 
@@ -176,8 +179,7 @@ impl Registry {
                 let enabled = ov.and_then(|o| o.enabled).unwrap_or(d.enabled);
                 // Local outputs are inherently ours to control; Cast devices
                 // are authoritative only when the config names a volume.
-                let authoritative_volume =
-                    d.kind == DeviceKind::Local || d.volume.is_some();
+                let authoritative_volume = d.kind == DeviceKind::Local || d.volume.is_some();
                 // Persisted slider values only matter when authoritative;
                 // otherwise 0.5 is a display placeholder until the device
                 // reports its real volume.
@@ -327,7 +329,9 @@ impl Registry {
 
     fn publish(&self, device: &Device) {
         // Errors just mean no subscribers; fine.
-        let _ = self.bus.send(ApiEvent::DeviceChanged { device: device.info() });
+        let _ = self.bus.send(ApiEvent::DeviceChanged {
+            device: device.info(),
+        });
     }
 
     /// Set the DESIRED volume (user intent). For Local devices this is also
@@ -339,7 +343,8 @@ impl Registry {
             return Err(RegistryError::InvalidValue("volume must be 0.0–1.0".into()));
         }
         let d = self.get(id).ok_or(RegistryError::UnknownDevice)?;
-        d.desired_volume_bits.store(v.to_bits() as u64, Ordering::Relaxed);
+        d.desired_volume_bits
+            .store(v.to_bits() as u64, Ordering::Relaxed);
         if d.kind == DeviceKind::Local {
             d.volume_bits.store(v.to_bits() as u64, Ordering::Relaxed);
         }
@@ -409,7 +414,11 @@ impl Registry {
         // immediately so UIs don't lag.
         {
             let mut st = d.state.lock();
-            *st = if on { DeviceState::Discovering } else { DeviceState::Disabled };
+            *st = if on {
+                DeviceState::Discovering
+            } else {
+                DeviceState::Disabled
+            };
         }
         self.publish(&d);
         Ok(d.info())
@@ -490,7 +499,11 @@ mod tests {
         let mut st = RuntimeState::default();
         st.devices.insert(
             "kitchen-speaker".into(),
-            DeviceOverride { volume: Some(0.9), delay_ms: Some(-100), enabled: None },
+            DeviceOverride {
+                volume: Some(0.9),
+                delay_ms: Some(-100),
+                enabled: None,
+            },
         );
         let reg = Registry::new(&cfg, &st, new_bus());
         let d = reg.get("kitchen-speaker").unwrap();
