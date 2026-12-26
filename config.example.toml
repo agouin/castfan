@@ -31,7 +31,18 @@ buffer_seconds = 60
 # Name shown in the Spotify device picker (Premium account required).
 device_name = "Whole Home"
 
-# Spotify stream bitrate: 96, 160 or 320 kbit/s.
+# Which Spotify client to use:
+#   "auto"      Soloist if it is installed, otherwise librespot (default)
+#   "soloist"   Spotify's official headless client; see README for setup
+#   "librespot" built in, but Spotify refuses to play on many accounts
+#backend = "auto"
+
+# Soloist binary (default: `soloist` on $PATH or in ~/.local/bin) and its
+# data directory (default: Soloist's own, ~/.local/share/soloist).
+#soloist_path = "/usr/local/bin/soloist"
+#soloist_data_dir = "/var/lib/castfan/soloist"
+
+# Spotify stream bitrate: 96, 160 or 320 kbit/s (librespot only).
 bitrate = 320
 
 # Credential cache directory.

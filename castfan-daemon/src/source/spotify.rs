@@ -139,6 +139,13 @@ async fn pump_events(
 ) {
     while let Some(ev) = events.recv().await {
         tracing::trace!(?ev, "player event");
+        if matches!(ev, PlayerEvent::Unavailable { .. }) {
+            tracing::error!(
+                "Spotify would not let librespot play this track. If every track fails with \
+                 \"error audio key\", Spotify has cut your account off from librespot: \
+                 install Soloist (see README, \"Spotify backends\")"
+            );
+        }
         if let Some(update) = update_from_event(&ev) {
             let changed = {
                 let mut np = now_playing.lock();

@@ -37,6 +37,7 @@ base_delay_ms = 500
 buffer_seconds = 10
 [spotify]
 device_name = "castfan smoke"
+backend = "librespot"
 [[devices]]
 name = "Fake One"
 volume = 0.5
@@ -58,11 +59,10 @@ if [ -n "$up" ]; then pass "daemon is up"; else
 fi
 
 echo "== REST =="
-DEV_JSON="$(curl -sf "http://127.0.0.1:$PORT/api/devices")"
 # Subset check: LAN discovery may legitimately add more devices.
 check "device list has both configured ids" python3 -c "
-import json,sys
-ids = {d['id'] for d in json.loads('''$DEV_JSON''')}
+import json,urllib.request
+ids = {d['id'] for d in json.load(urllib.request.urlopen('http://127.0.0.1:$PORT/api/devices'))}
 assert {'fake-one','fake-two'} <= ids, ids
 "
 

@@ -12,7 +12,7 @@ receiver in the basement, or the PC you're sitting at right now.
 <br clear="left">
 
 `castfan` is a Linux daemon that shows up in the Spotify device picker
-as **one device** (via embedded [librespot]). Pick it, press play, and
+as **one device** (via Spotify's [Soloist] or embedded [librespot]). Pick it, press play, and
 the audio fans out to every output you've enabled — **Google Cast**
 speakers and TVs, **DLNA/UPnP renderers** (AV receivers, smart TVs),
 and the daemon machine's **own audio output** — each with its own
@@ -21,7 +21,7 @@ every room into sync *by ear*.
 
 ```
 Spotify app ──Connect──▶ castfan daemon ──HTTP WAV──▶ Chromecast / Cast speakers / TVs
-                          │  librespot → ring buffer (60 s, never stops)      / AV receivers
+                          │  Spotify → ring buffer   (60 s, never stops)      / AV receivers
                           │  axum: /stream/{device} @ (now − base − trim)     / this computer
                           │  rust_cast: LOAD / volume / heartbeat / reconnect
                           └─ REST + SSE ◀── web UI · castfan-gtk · curl
@@ -31,6 +31,7 @@ Control it from the built-in web UI, the GTK4/libadwaita desktop app,
 or `curl`.
 
 [librespot]: https://github.com/librespot-org/librespot
+[Soloist]: https://developer.spotify.com/documentation/soloist
 
 [![CI](https://github.com/agouin/castfan/actions/workflows/ci.yml/badge.svg)](https://github.com/agouin/castfan/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/agouin/castfan)](https://github.com/agouin/castfan/releases)
@@ -105,7 +106,8 @@ of snapping it back.
 
 ## Requirements
 
-- **Spotify Premium** (a librespot/Connect constraint).
+- **Spotify Premium**, and for most accounts [Soloist] (see
+  [Spotify backends](#spotify-backends)).
 - Linux, Rust (pinned via `rust-toolchain.toml`), and for the GTK app:
   - Fedora: `gtk4-devel libadwaita-devel openssl-devel alsa-lib-devel`
   - Debian/Ubuntu: `libgtk-4-dev libadwaita-1-dev libssl-dev libasound2-dev pkg-config`
@@ -148,6 +150,32 @@ UI — discovered devices are already listed; enable the ones you want.
 The desktop app (`./target/release/castfan-gtk`) talks to the same API
 (`--url http://host:8977` or `CASTFAN_URL` for a remote daemon).
 
+## Spotify backends
+
+Spotify is cutting accounts off from librespot: login works and castfan
+shows up in the picker, but every track fails with `error audio key 0 1`
+and nothing plays ([librespot #1649]). The fix is to let Spotify's own
+headless client, [Soloist], do the playing. castfan starts it, gives it a
+private silent output, and captures that into the ring buffer.
+
+1. Download Soloist and put it on your `$PATH` (or in `~/.local/bin`).
+   castfan can't bundle it: Spotify doesn't allow redistribution.
+2. Create an API key at <https://developer.spotify.com/dashboard/soloist>
+   (needs Premium) and save it with `soloist setup-api-key`.
+3. Start castfan and pick it in the Spotify app once to log in.
+
+With `spotify.backend = "auto"` (the default) castfan uses Soloist
+whenever it is installed, and librespot otherwise. Things to know:
+
+- It needs PipeWire or PulseAudio plus `pactl` and `parec`
+  (`pulseaudio-utils`), so the daemon must run inside a user session.
+- **Soloist builds expire after 90 days.** castfan logs when that is the
+  problem; download a fresh build and restart.
+- Only one Soloist can use a data directory at a time.
+- Spotify's terms apply to your use of Soloist.
+
+[librespot #1649]: https://github.com/librespot-org/librespot/issues/1649
+
 ## Configuration
 
 See [`config.example.toml`](config.example.toml) — every field is
@@ -163,7 +191,10 @@ castfan authoritative for a device's volume.
 | `daemon.advertise_host` | autodetect | Host Cast devices use to reach the daemon |
 | `daemon.state_file` | next to config | Where runtime slider changes persist |
 | `spotify.device_name` | `Whole Home` | Name in the Spotify picker |
-| `spotify.bitrate` | `320` | 96 / 160 / 320 kbit/s |
+| `spotify.backend` | `auto` | `auto`, `soloist` or `librespot` (see [Spotify backends](#spotify-backends)) |
+| `spotify.soloist_path` | autodetect | Soloist binary |
+| `spotify.soloist_data_dir` | Soloist's own | Soloist API key and login |
+| `spotify.bitrate` | `320` | 96 / 160 / 320 kbit/s (librespot only) |
 | `spotify.cache_dir` | `~/.cache/castfan` | Spotify credential cache |
 | `devices[].name` | — | Must match the Cast/UPnP friendly name exactly |
 | `devices[].type` | `cast` | `cast`, `dlna`, or `local` (this machine's audio) |
@@ -236,6 +267,9 @@ steps in the file's header comment.
 
 ## Troubleshooting
 
+- **Shows up in Spotify but nothing plays**, with `error audio key` in
+  the log: Spotify has cut your account off from librespot. Set up
+  Soloist (see [Spotify backends](#spotify-backends)).
 - **Build breaks in `librespot-core`'s build script** after a
   `cargo update`: the lockfile pins `vergen 9.0.6` deliberately
   (vergen 9.1 is incompatible with vergen-gitcl 1.0.8). Restore with

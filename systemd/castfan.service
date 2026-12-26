@@ -7,6 +7,10 @@
 #   sudo install -Dm644 systemd/castfan.service /etc/systemd/system/castfan.service
 #   sudo systemctl daemon-reload && sudo systemctl enable --now castfan
 #
+# This system service has no audio session, so it only works with the
+# librespot backend. For Soloist, run castfan as a user service instead
+# (see "Spotify backends" in the README).
+#
 # The state file and Spotify credential cache land in /var/lib/castfan.
 
 [Unit]

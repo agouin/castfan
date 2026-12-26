@@ -154,6 +154,17 @@ broadcast::Sender<ApiEvent>`), `stream/` (wav framing + `wav_stream`),
 `api.rs` (`AppState`, `router`), `config.rs` (`Config`, `RuntimeState`),
 `castfan-types` (all API payloads).
 
+### `source/soloist.rs`
+
+Added 2026-12-25 because Spotify refuses librespot audio keys on many
+accounts. Soloist (child process) → per-process null sink
+`castfan_capture_<pid>` → `parec` on its monitor → `SourceQueue`. Track
+info comes from Soloist's loopback WebSocket: `playback_state` is a full
+snapshot on every change; `buffering` deliberately leaves the state alone
+so devices don't mute/unmute between tracks. 200 ms of silence is queued
+first because a real-time source has no backlog to absorb jitter. Sinks
+left by a killed daemon are swept on the next start (owner pid gone).
+
 ### `source/spotify.rs`
 
 ```rust

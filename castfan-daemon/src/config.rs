@@ -53,13 +53,34 @@ impl Default for DaemonConfig {
     }
 }
 
+/// Which Spotify client feeds the ring.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpotifyBackend {
+    /// Soloist when its binary is installed, librespot otherwise.
+    #[default]
+    Auto,
+    /// Spotify's official headless client (needs PipeWire/PulseAudio).
+    Soloist,
+    /// Embedded librespot. Spotify refuses it audio keys on many accounts.
+    Librespot,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpotifyConfig {
+    #[serde(default)]
+    pub backend: SpotifyBackend,
+    /// Soloist binary. Default: `soloist` on `$PATH` or in `~/.local/bin`.
+    #[serde(default)]
+    pub soloist_path: Option<PathBuf>,
+    /// Soloist data directory (API key, login). Default: Soloist's own.
+    #[serde(default)]
+    pub soloist_data_dir: Option<PathBuf>,
     /// Name shown in the Spotify device picker.
     #[serde(default = "d_device_name")]
     pub device_name: String,
-    /// Spotify stream bitrate: 96, 160 or 320 kbit/s.
+    /// Spotify stream bitrate: 96, 160 or 320 kbit/s (librespot only).
     #[serde(default = "d_bitrate")]
     pub bitrate: u16,
     /// Credential/audio cache directory.
@@ -71,6 +92,9 @@ pub struct SpotifyConfig {
 impl Default for SpotifyConfig {
     fn default() -> Self {
         SpotifyConfig {
+            backend: SpotifyBackend::default(),
+            soloist_path: None,
+            soloist_data_dir: None,
             device_name: d_device_name(),
             bitrate: d_bitrate(),
             cache_dir: None,
@@ -295,6 +319,14 @@ mod tests {
         assert_eq!(cfg.daemon.bind, "0.0.0.0:8977");
         assert_eq!(cfg.daemon.base_delay_ms, 3000);
         assert_eq!(cfg.spotify.device_name, "Whole Home");
+        assert_eq!(cfg.spotify.backend, SpotifyBackend::Auto);
+    }
+
+    #[test]
+    fn backend_names() {
+        let cfg: Config = toml::from_str("[spotify]\nbackend = \"soloist\"").unwrap();
+        assert_eq!(cfg.spotify.backend, SpotifyBackend::Soloist);
+        assert!(toml::from_str::<Config>("[spotify]\nbackend = \"nope\"").is_err());
     }
 
     #[test]

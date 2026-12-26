@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use castfan_daemon::api::{self, AppState};
-use castfan_daemon::config::{Config, RuntimeState};
+use castfan_daemon::config::{Config, RuntimeState, SpotifyBackend};
 use castfan_daemon::events::new_bus;
 use castfan_daemon::registry::Registry;
 use castfan_daemon::ring::{self, RingBuffer, SAMPLE_RATE};
@@ -65,17 +65,37 @@ async fn main() -> anyhow::Result<()> {
         let now_playing = now_playing.clone();
         let shutdown = shutdown.clone();
         async move {
+            let use_soloist = match spotify_cfg.backend {
+                SpotifyBackend::Soloist => true,
+                SpotifyBackend::Librespot => false,
+                SpotifyBackend::Auto => source::soloist::find_binary(&spotify_cfg).is_some(),
+            };
+            tracing::info!(
+                backend = if use_soloist { "soloist" } else { "librespot" },
+                "starting Spotify source"
+            );
             loop {
-                match source::spotify::run(
-                    spotify_cfg.clone(),
-                    cache_dir.clone(),
-                    queue.clone(),
-                    bus.clone(),
-                    now_playing.clone(),
-                    shutdown.clone(),
-                )
-                .await
-                {
+                let result = if use_soloist {
+                    source::soloist::run(
+                        spotify_cfg.clone(),
+                        queue.clone(),
+                        bus.clone(),
+                        now_playing.clone(),
+                        shutdown.clone(),
+                    )
+                    .await
+                } else {
+                    source::spotify::run(
+                        spotify_cfg.clone(),
+                        cache_dir.clone(),
+                        queue.clone(),
+                        bus.clone(),
+                        now_playing.clone(),
+                        shutdown.clone(),
+                    )
+                    .await
+                };
+                match result {
                     Ok(()) => break, // clean shutdown
                     Err(e) => {
                         tracing::error!("spotify source failed: {e:#}; restarting in 5s");
