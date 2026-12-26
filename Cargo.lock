@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "castfan-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "castfan-gtk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "castfan-types",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "castfan-types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
 ]
